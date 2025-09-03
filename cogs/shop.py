@@ -6,12 +6,11 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from sheets.manager import SheetManager
-from utils.cart import Cart
+from utils.db import DB
 
 SHEET_NAME = os.getenv("GOOGLE_SHEET_NAME", "Stonewall_Commisary")
 SHOPKEEPER_ROLE_ID = int(os.getenv("SHOPKEEPER_ROLE_ID", "0"))
 ORDERS_CHANNEL_ID = int(os.getenv("ORDERS_CHANNEL_ID", "0"))
-
 
 def is_shopkeeper():
     async def predicate(interaction: discord.Interaction) -> bool:
@@ -20,55 +19,67 @@ def is_shopkeeper():
         return any(r.id == SHOPKEEPER_ROLE_ID for r in interaction.user.roles)
     return app_commands.check(predicate)
 
-
 class ShopCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         creds = os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
         self.sheet = SheetManager(SHEET_NAME, credentials_file=creds)
-        self.carts: dict[int, Cart] = {}       # user_id -> Cart
-        self.panels: dict[int, int] = {}       # user_id -> ephemeral panel message_id
+        self.db = DB(path=os.getenv("DB_PATH", "data/commisary.db"))
+        self.panels: dict[int, int] = {}  # user_id -> ephemeral panel message_id
 
-    # ----------------- helpers -----------------
-    def _cart_for(self, user_id: int) -> Cart:
-        if user_id not in self.carts:
-            self.carts[user_id] = Cart()
-        return self.carts[user_id]
+    # ---------- first-run sync ----------
+    async def initial_sync(self):
+        """If DB has no items yet, pull Storefront from Sheets once."""
+        try:
+            current = await self.db.get_storefront()
+            if current:
+                print(f"[shop] DB has {len(current)} item(s); skipping first-run sync.")
+                return
 
+            print("[shop] First-run: syncing prices from Sheets...")
+            rows = await asyncio.to_thread(self.sheet.get_storefront)
+
+            items = []
+            for r in rows:
+                items.append({
+                    "item_id": r.get("item_id") or (r.get("name","").lower().replace(" ", "-") or "item"),
+                    "name": r["name"],
+                    "price_cp": int(r.get("price_cp") or 0),
+                    "weekly_max": int(r.get("weekly_max") or 0),
+                    "note": r.get("note", ""),
+                    "category": r.get("category", ""),
+                    "for_sale": 1,
+                })
+            n = await self.db.upsert_items(items)
+            print(f"[shop] First-run sync complete: {n} item(s).")
+        except Exception as e:
+            print(f"[shop] First-run sync FAILED: {e}")
+
+    # ---------- panel utilities ----------
     async def _ensure_panel(self, interaction: discord.Interaction) -> int:
-        """
-        Ensure the user has a single ephemeral 'panel' message.
-        Returns the message ID (used to edit the panel).
-        """
         msg_id = self.panels.get(interaction.user.id)
         if msg_id:
             return msg_id
-        # Create initial panel message
         msg = await interaction.followup.send("Loading shop…", ephemeral=True)
         self.panels[interaction.user.id] = msg.id
         return msg.id
 
     async def _edit_panel(self, interaction: discord.Interaction, embed: discord.Embed, view: discord.ui.View):
-        """
-        Edit the user's panel message in-place.
-        Falls back to a fresh ephemeral message if we lost the original.
-        """
         msg_id = self.panels.get(interaction.user.id)
         if msg_id:
             try:
                 await interaction.followup.edit_message(message_id=msg_id, embed=embed, view=view)
                 return
             except discord.NotFound:
-                # panel vanished; create a new one
                 pass
         msg = await interaction.followup.send(embed=embed, view=view, ephemeral=True)
         self.panels[interaction.user.id] = msg.id
 
-    # ----------------- renderers -----------------
-    def _render_storefront(self, items: list[dict]) -> tuple[discord.Embed, discord.ui.View]:
+    # ---------- storefront render ----------
+    def _embed_storefront(self, items: list[dict]) -> tuple[discord.Embed, discord.ui.View]:
         embed = discord.Embed(
             title="🛒 Stonewall Commisary",
-            description="Select an item to purchase.",
+            description="Select an item to add to your order.",
             color=discord.Color.blurple(),
         )
 
@@ -77,7 +88,7 @@ class ShopCog(commands.Cog):
             options.append(discord.SelectOption(
                 label=it["name"][:100],
                 value=f"{it['item_id']}::{idx}",
-                description=f"{self.sheet.format_cp(it['price_cp'])} — {it['stock']} in stock"[:100],
+                description=f"{self.sheet.format_cp(int(it['price_cp']))} — Weekly max {int(it.get('weekly_max',0))}"[:100],
             ))
 
         select = discord.ui.Select(placeholder="Choose an item", options=options)
@@ -99,7 +110,6 @@ class ShopCog(commands.Cog):
 
                 async def on_submit(self, mi: discord.Interaction):
                     await mi.response.defer(ephemeral=True)
-                    # validate qty
                     try:
                         qty = int(float(self.qty.value))
                         if qty <= 0:
@@ -107,18 +117,37 @@ class ShopCog(commands.Cog):
                     except Exception:
                         return await mi.followup.send("Quantity must be a number.", ephemeral=True)
 
-                    # weekly cap & stock check
-                    bought = await asyncio.to_thread(self.cog.sheet.get_user_item_qty_last_7d, mi.user.id, self.item["item_id"])
-                    allowed = max(0, min(self.item["stock"], self.item["weekly_max"] - bought))
-                    if allowed <= 0:
-                        return await mi.followup.send("You can't buy any more of this item this week (cap/stock).", ephemeral=True)
-                    if qty > allowed:
-                        return await mi.followup.send(f"Max allowed now is **{allowed}** (cap/stock).", ephemeral=True)
+                    # find or create one order message per user
+                    order = await self.cog.db.get_open_order_for_user(mi.user.id)
+                    channel = self.cog.bot.get_channel(ORDERS_CHANNEL_ID)
+                    if channel is None:
+                        return await mi.followup.send("Orders channel is not configured correctly.", ephemeral=True)
 
-                    # add to cart and show cart
-                    cart = self.cog._cart_for(mi.user.id)
-                    cart.add(self.item["item_id"], self.item["name"], qty, int(self.item["price_cp"]))
-                    embed2, view2 = self.cog._render_cart(mi.user.id)
+                    if order is None:
+                        # new order message
+                        preview = f"• **{self.item['name']}** x{qty} — {self.cog.sheet.format_cp(int(self.item['price_cp']))} each"
+                        order_embed = discord.Embed(
+                            title=f"Order — {mi.user}",
+                            description=preview,
+                            color=discord.Color.orange()
+                        )
+                        order_msg = await channel.send(embed=order_embed)
+                        order_id = await self.cog.db.create_order(mi.user.id, order_msg.id)
+                        await order_msg.edit(view=self.cog._ticket_actions_view())
+                    else:
+                        order_id = int(order["order_id"])
+                        order_msg = await channel.fetch_message(int(order["message_id"]))
+
+                    # append line in DB
+                    await self.cog.db.add_line(order_id, item["item_id"], item["name"], qty, int(item["price_cp"]),
+                                               purpose=str(self.purpose.value or ""))
+
+                    # update order message
+                    await self.cog._refresh_order_message(order_msg, order_id)
+
+                    # back to storefront
+                    items2 = await self.cog.db.get_storefront()
+                    embed2, view2 = self.cog._embed_storefront(items2)
                     await self.cog._edit_panel(mi, embed2, view2)
 
             await i.response.send_modal(QuantityModal(self, item))
@@ -128,86 +157,24 @@ class ShopCog(commands.Cog):
         view.add_item(select)
         return embed, view
 
-    def _render_cart(self, user_id: int) -> tuple[discord.Embed, discord.ui.View]:
-        cart = self._cart_for(user_id)
-        if not cart.items:
-            embed = discord.Embed(title="🧺 Your Cart", description="Your cart is empty.", color=discord.Color.green())
-            view = discord.ui.View(timeout=300)
-            return embed, view
-
-        total_cp = cart.total_cp()
-        lines = [f"• **{ci.name}** x{ci.qty} — {self.sheet.format_cp(ci.price_cp)} each" for ci in cart.items]
-        desc = "\n".join(lines) + f"\n\n**Total:** {self.sheet.format_cp(total_cp)}"
-        embed = discord.Embed(title="🧺 Your Cart", description=desc, color=discord.Color.green())
-
-        class CartView(discord.ui.View):
-            def __init__(self, cog: "ShopCog", uid: int):
-                super().__init__(timeout=300)
-                self.cog = cog
-                self.uid = uid
-
-            @discord.ui.button(style=discord.ButtonStyle.secondary, label="Add more")
-            async def add_more(self, interaction: discord.Interaction, button: discord.ui.Button):
-                await interaction.response.defer(ephemeral=True)
-                items = await asyncio.to_thread(self.cog.sheet.get_storefront_cached)
-                embed2, view2 = self.cog._render_storefront(items)
-                await self.cog._edit_panel(interaction, embed2, view2)
-
-            @discord.ui.button(style=discord.ButtonStyle.danger, label="Clear cart")
-            async def clear_cart(self, interaction: discord.Interaction, button: discord.ui.Button):
-                self.cog.carts.pop(self.uid, None)
-                await interaction.response.defer(ephemeral=True)
-                embed2, view2 = self.cog._render_cart(self.uid)
-                await self.cog._edit_panel(interaction, embed2, view2)
-
-            @discord.ui.button(style=discord.ButtonStyle.success, label="Checkout")
-            async def checkout(self, interaction: discord.Interaction, button: discord.ui.Button):
-                await interaction.response.defer(ephemeral=True)
-                await self.cog._checkout(interaction)
-
-        view = CartView(self, user_id)
-        return embed, view
-
-    # ----------------- flows -----------------
-    async def _show_storefront_panel(self, interaction: discord.Interaction):
-        await self._ensure_panel(interaction)
-        items = await asyncio.to_thread(self.sheet.get_storefront_cached)
-        embed, view = self._render_storefront(items)
-        await self._edit_panel(interaction, embed, view)
-
-    async def _checkout(self, interaction: discord.Interaction):
-        cart = self._cart_for(interaction.user.id)
-        if not cart.items:
-            return await interaction.followup.send("Your cart is empty.", ephemeral=True)
-
-        channel = self.bot.get_channel(ORDERS_CHANNEL_ID)
-        if channel is None:
-            return await interaction.followup.send("Orders channel is not configured correctly.", ephemeral=True)
-
-        # Order summary
-        lines = [f"• **{ci.name}** x{ci.qty} — {self.sheet.format_cp(ci.price_cp)} each" for ci in cart.items]
-        total_cp = cart.total_cp()
-        order_embed = discord.Embed(
-            title=f"New Order from {interaction.user}",
-            description="\n".join(lines) + f"\n\n**Total:** {self.sheet.format_cp(total_cp)}",
-            color=discord.Color.orange()
+    async def _refresh_order_message(self, order_msg: discord.Message, order_id: int):
+        lines = await self.db.get_lines(order_id)
+        total_cp = await self.db.order_total_cp(order_id)
+        desc = "\n".join(
+            f"• **{ln['name']}** x{ln['qty']} — {self.sheet.format_cp(int(ln['price_cp']))} each"
+            for ln in lines
         )
+        desc += f"\n\n**Total:** {self.sheet.format_cp(total_cp)}"
+        title = order_msg.embeds[0].title if order_msg.embeds else f"Order — {order_msg.author}"
+        embed = discord.Embed(title=title, description=desc, color=discord.Color.orange())
+        await order_msg.edit(embed=embed, view=self._ticket_actions_view())
 
-        # Post a single message (no per-order thread)
-        order_msg = await channel.send(embed=order_embed)
+    def _ticket_actions_view(self) -> discord.ui.View:
+        cog = self
 
-        # Write to Requests_Active (one row per line item) with Ticket ID = order message id
-        for ci in cart.items:
-            item = {"item_id": ci.item_id, "name": ci.name, "price_cp": ci.price_cp}
-            await self.sheet.append_active_request(
-                interaction.user.id, str(interaction.user), item, ci.qty, "", order_msg.id
-            )
-
-        # Ticket actions on the order message
         class TicketActions(discord.ui.View):
-            def __init__(self, cog: "ShopCog"):
+            def __init__(self):
                 super().__init__(timeout=None)
-                self.cog = cog
 
             async def _ensure_shopkeeper(self, i: discord.Interaction) -> bool:
                 if not isinstance(i.user, discord.Member):
@@ -219,92 +186,96 @@ class ShopCog(commands.Cog):
                 await i.response.defer(ephemeral=True)
                 if not await self._ensure_shopkeeper(i):
                     return await i.followup.send("You need the Shopkeeper role to do that.", ephemeral=True)
-                ticket_id = i.message.id  # order message id
-                count = await self.cog.sheet.fulfill_all_by_ticket(ticket_id, str(i.user))
-                await i.followup.send(f"✅ Fulfilled {count} line(s). Stock updated.", ephemeral=True)
+
+                order = await cog.db.get_order_by_message(i.message.id)
+                if not order:
+                    return await i.followup.send("Order not found.", ephemeral=True)
+                order_id = int(order["order_id"])
+                lines = await cog.db.get_lines(order_id)
+
+                # Write to Sheets (log + decrement stock)
+                await cog.sheet.log_lines_to_requests(
+                    lines=lines,
+                    discord_id=int(order["user_id"]),
+                    discord_name=str(i.guild.get_member(int(order["user_id"])) or order["user_id"]),
+                    ticket_id=i.message.id,
+                    status="Fulfilled",
+                    assigned_to=str(i.user),
+                    decrement_stock=True,
+                )
+
+                await cog.db.close_order(order_id, "fulfilled")
+                await i.followup.send("✅ Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
 
             @discord.ui.button(style=discord.ButtonStyle.danger, label="Cancel")
             async def cancel(self, i: discord.Interaction, button: discord.ui.Button):
                 await i.response.defer(ephemeral=True)
                 if not await self._ensure_shopkeeper(i):
                     return await i.followup.send("You need the Shopkeeper role to do that.", ephemeral=True)
-                ticket_id = i.message.id
-                count = await self.cog.sheet.cancel_all_by_ticket(ticket_id, str(i.user))
-                await i.followup.send(f"🛑 Cancelled {count} line(s).", ephemeral=True)
 
-        await order_msg.edit(view=TicketActions(self))
+                order = await cog.db.get_order_by_message(i.message.id)
+                if not order:
+                    return await i.followup.send("Order not found.", ephemeral=True)
+                order_id = int(order["order_id"])
+                lines = await cog.db.get_lines(order_id)
 
-        # Clear cart & update panel
-        self.carts.pop(interaction.user.id, None)
-        await interaction.followup.send(f"✅ Order created: {order_msg.jump_url}", ephemeral=True)
-        # Optionally take the user back to storefront
-        items = await asyncio.to_thread(self.sheet.get_storefront_cached)
-        embed, view = self._render_storefront(items)
-        await self._edit_panel(interaction, embed, view)
+                # Write to Sheets (log as Cancelled; no stock change)
+                await cog.sheet.log_lines_to_requests(
+                    lines=lines,
+                    discord_id=int(order["user_id"]),
+                    discord_name=str(i.guild.get_member(int(order["user_id"])) or order["user_id"]),
+                    ticket_id=i.message.id,
+                    status="Cancelled",
+                    assigned_to=str(i.user),
+                    decrement_stock=False,
+                )
 
-    # ----------------- commands -----------------
+                await cog.db.close_order(order_id, "cancelled")
+                await i.followup.send("🛑 Cancelled. Logged to Sheets.", ephemeral=True)
+
+        return TicketActions()
+
+    # ---------- commands ----------
     @app_commands.command(name="shop", description="Open the Stonewall Commisary shop")
     async def shop(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        await self._show_storefront_panel(interaction)
+        await self._ensure_panel(interaction)
+        items = await self.db.get_storefront()
+        if not items:
+            embed = discord.Embed(
+                title="🛒 Stonewall Commisary",
+                description="No items are available right now.\n\n*(Shopkeepers: run `/shopkeeper_sync_prices` to pull the current price list from Sheets.)*",
+                color=discord.Color.blurple()
+            )
+            return await self._edit_panel(interaction, embed, discord.ui.View())
+        embed, view = self._embed_storefront(items)
+        await self._edit_panel(interaction, embed, view)
 
-    class AddItemModal(discord.ui.Modal, title="Add Inventory Item"):
-        def __init__(self, cog: "ShopCog"):
-            super().__init__(timeout=300)
-            self.cog = cog
-            self.name = discord.ui.TextInput(label="Name", min_length=2, max_length=80, required=True)
-            self.category = discord.ui.TextInput(label="Category (e.g., Consumes, Materials)", required=True)
-            self.price = discord.ui.TextInput(label="Price (cp)", placeholder="e.g., 22000 for 2g 20s", required=True)
-            self.weekly = discord.ui.TextInput(label="Weekly Max", placeholder="e.g., 5", required=True)
-            self.stock = discord.ui.TextInput(label="Starting Stock", placeholder="e.g., 10", required=True)
-            self.note = discord.ui.TextInput(label="Note (optional)", style=discord.TextStyle.paragraph, required=False)
-            self.for_sale = discord.ui.TextInput(label="Put on Storefront now? (yes/no)", required=True, default="yes")
-            for comp in (self.name, self.category, self.price, self.weekly, self.stock, self.note, self.for_sale):
-                self.add_item(comp)
-
-        async def on_submit(self, interaction: discord.Interaction):
-            await interaction.response.defer(ephemeral=True)
-            def to_bool(s: str) -> bool: return str(s).strip().lower() in {"1","true","yes","y"}
-            try:
-                item_id = await self.cog.sheet.add_inventory_item(
-                    name=str(self.name.value),
-                    category=str(self.category.value),
-                    price_cp=int(float(self.price.value)),
-                    weekly_max=int(float(self.weekly.value)),
-                    stock=int(float(self.stock.value)),
-                    note=str(self.note.value or ""),
-                    for_sale=to_bool(self.for_sale.value),
-                )
-            except Exception as e:
-                return await interaction.followup.send(f"Error adding item: `{e}`", ephemeral=True)
-            await interaction.followup.send(f"✅ Added **{self.name.value}** with ID `{item_id}`.", ephemeral=True)
-
-    @app_commands.command(name="shopkeeper_add_item", description="Add a new item to Inventory")
+    @app_commands.command(
+        name="shopkeeper_sync_prices",
+        description="Pull the current Storefront from Sheets into the bot (names/prices/weeklies; no stock)."
+    )
     @is_shopkeeper()
-    async def shopkeeper_add_item(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(self.AddItemModal(self))
+    async def shopkeeper_sync_prices(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        rows = await asyncio.to_thread(self.sheet.get_storefront)
+        items = []
+        for r in rows:
+            items.append({
+                "item_id": r.get("item_id") or (r.get("name","").lower().replace(" ", "-") or "item"),
+                "name": r["name"],
+                "price_cp": int(r.get("price_cp") or 0),
+                "weekly_max": int(r.get("weekly_max") or 0),
+                "note": r.get("note", ""),
+                "category": r.get("category", ""),
+                "for_sale": 1,
+            })
+        n = await self.db.upsert_items(items)
+        await interaction.followup.send(f"✅ Synced {n} item(s) from Sheets into the bot.", ephemeral=True)
 
-    class RestockModal(discord.ui.Modal, title="Restock Item"):
-        def __init__(self, cog: "ShopCog"):
-            super().__init__(timeout=300)
-            self.cog = cog
-            self.identifier = discord.ui.TextInput(label="Item ID or Name", required=True)
-            self.qty = discord.ui.TextInput(label="Quantity to add", required=True, placeholder="e.g., 5")
-            self.add_item(self.identifier); self.add_item(self.qty)
-
-        async def on_submit(self, interaction: discord.Interaction):
-            await interaction.response.defer(ephemeral=True)
-            try:
-                new_stock = await self.cog.sheet.restock_item(str(self.identifier.value), int(float(self.qty.value)))
-            except Exception as e:
-                return await interaction.followup.send(f"Error: `{e}`", ephemeral=True)
-            await interaction.followup.send(f"✅ New stock: {new_stock}", ephemeral=True)
-
-    @app_commands.command(name="shopkeeper_restock", description="Increase stock for an item")
-    @is_shopkeeper()
-    async def shopkeeper_restock(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(self.RestockModal(self))
-
-
+# ---------- extension entry point ----------
 async def setup(bot: commands.Bot):
-    await bot.add_cog(ShopCog(bot))
+    cog = ShopCog(bot)
+    await bot.add_cog(cog)
+    # kickoff first-run sync in the background (non-blocking)
+    bot.loop.create_task(cog.initial_sync())

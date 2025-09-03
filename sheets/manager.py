@@ -1,96 +1,109 @@
+# sheets/manager.py
 import os
-import re
-import time
 import gspread
 import asyncio
 from datetime import date, datetime, timedelta
 from typing import List, Dict, Any
 from gspread.utils import rowcol_to_a1
 
-def _slugify(text: str) -> str:
-    text = re.sub(r'[^a-zA-Z0-9]+', '-', text.strip().lower()).strip('-')
-    return text or "item"
 
 class SheetManager:
-    def __init__(self, sheet_name: str, credentials_file: str = None):
-        creds = credentials_file or os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
-        self.gc = gspread.service_account(filename=creds)
+    """
+    Google Sheets helper.
+
+    Tabs expected (configurable via env):
+      - Storefront (read-only for sync)
+      - Inventory  (for stock updates on fulfill)
+      - Requests_Active (legacy helpers kept)
+      - Requests_Log    (final log writes on fulfill/cancel)
+      - Config (Key/Value; CopperPerGold used for price formatting)
+    """
+
+    def __init__(self, sheet_name: str, credentials_file: str | None = None):
+        creds_file = credentials_file or os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
+        self.gc = gspread.service_account(filename=creds_file)
         self.sh = self.gc.open(sheet_name)
-        self.storefront_ws = self.sh.worksheet(os.getenv("STOREFRONT_SHEET","Storefront"))
-        self.inventory_ws = self.sh.worksheet(os.getenv("INVENTORY_SHEET","Inventory"))
-        self.req_active_ws = self.sh.worksheet(os.getenv("REQUESTS_ACTIVE_SHEET","Requests_Active"))
-        self.req_log_ws = self.sh.worksheet(os.getenv("REQUESTS_LOG_SHEET","Requests_Log"))
+
+        # Tab names (can be overridden with env)
+        storefront_name = os.getenv("STOREFRONT_SHEET", "Storefront")
+        inventory_name = os.getenv("INVENTORY_SHEET", "Inventory")
+        ra_name = os.getenv("REQUESTS_ACTIVE_SHEET", "Requests_Active")
+        rl_name = os.getenv("REQUESTS_LOG_SHEET", "Requests_Log")
+
+        # Worksheets
+        self.storefront_ws = self.sh.worksheet(storefront_name)
+        self.inventory_ws = self.sh.worksheet(inventory_name)
+        # Keep these around even if not used in the new flow
+        self.req_active_ws = self.sh.worksheet(ra_name)
+        self.req_log_ws = self.sh.worksheet(rl_name)
         self.config_ws = self.sh.worksheet("Config")
+
+        # Concurrency guard for write ops
         self.lock = asyncio.Lock()
 
-        # Simple cache for speed
-        self._storefront_cache: List[Dict[str,Any]] | None = None
-        self._storefront_cached_at: float = 0.0
-        self._storefront_ttl = int(os.getenv("STOREFRONT_CACHE_TTL", "60"))  # seconds
+    # ---------------- Config / formatting ----------------
 
-    # ---------- CONFIG / FORMAT ----------
     def _cfg_cpg(self) -> int:
-        rows = self.config_ws.get_all_records()
-        for r in rows:
-            if str(r.get("Key")).strip() == "CopperPerGold":
-                try:
+        """CopperPerGold from Config (defaults to 10000)."""
+        try:
+            rows = self.config_ws.get_all_records()
+            for r in rows:
+                if str(r.get("Key")).strip() == "CopperPerGold":
                     return int(r.get("Value"))
-                except Exception:
-                    pass
+        except Exception:
+            pass
         return 10000
 
-    def format_cp(self, cp:int) -> str:
+    def format_cp(self, cp: int) -> str:
+        """Format copper (int) -> 'Xg Ys' using CopperPerGold."""
         cpg = self._cfg_cpg()
         g = cp // cpg
         s = (cp % cpg) // 100
         return f"{g}g {s}s"
 
-    # ---------- READS ----------
+    # ---------------- Reads ----------------
+
     def get_storefront(self) -> List[Dict[str, Any]]:
-        """Live read (no cache)."""
+        """
+        Read the Storefront tab into a normalized list.
+        Expected visible headers include at least:
+          Name | Price (cp) | Weekly Max | Stock | Note
+        Hidden (or right-hand) helper headers:
+          Item ID | Category
+        """
         rows = self.storefront_ws.get_all_records()
-        items = []
+        out: List[Dict[str, Any]] = []
         for r in rows:
             name = str(r.get("Name") or "").strip()
             if not name:
                 continue
-            try:
-                price_cp = int(float(r.get("Price (cp)") or 0))
-            except Exception:
-                price_cp = 0
-            try:
-                stock = int(float(r.get("Stock") or 0))
-            except Exception:
-                stock = 0
-            try:
-                weekly_max = int(float(r.get("Weekly Max") or 0))
-            except Exception:
-                weekly_max = 0
+            # Robust numeric casts
+            def as_int(v, default=0):
+                try:
+                    return int(float(v))
+                except Exception:
+                    return default
 
-            items.append({
-                "item_id": str(r.get("Item ID") or "").strip(),
-                "name": name,
-                "price_cp": price_cp,
-                "stock": stock,
-                "weekly_max": weekly_max,
-                "note": str(r.get("Note") or "").strip(),
-                "category": str(r.get("Category") or "").strip(),
-            })
-        return items
-
-    def get_storefront_cached(self) -> List[Dict[str, Any]]:
-        """Cached read with TTL (default 60s)."""
-        now = time.time()
-        if self._storefront_cache is not None and (now - self._storefront_cached_at) < self._storefront_ttl:
-            return self._storefront_cache
-        data = self.get_storefront()
-        self._storefront_cache = data
-        self._storefront_cached_at = now
-        return data
+            out.append(
+                {
+                    "item_id": str(r.get("Item ID") or "").strip(),
+                    "name": name,
+                    "price_cp": as_int(r.get("Price (cp)")),
+                    "weekly_max": as_int(r.get("Weekly Max")),
+                    "stock": as_int(r.get("Stock")),
+                    "note": str(r.get("Note") or "").strip(),
+                    "category": str(r.get("Category") or "").strip(),
+                }
+            )
+        return out
 
     def get_user_item_qty_last_7d(self, discord_id: str, item_id: str) -> int:
-        now = datetime.utcnow().date()
-        week_ago = now - timedelta(days=7)
+        """
+        Helper kept for legacy flows: sum quantity across Active+Log for the last 7 days.
+        (Not required in the new SQLite flow unless you want to hard-check via Sheets.)
+        """
+        today = datetime.utcnow().date()
+        week_ago = today - timedelta(days=7)
         total = 0
         for ws in (self.req_active_ws, self.req_log_ws):
             for r in ws.get_all_records():
@@ -98,96 +111,246 @@ class SheetManager:
                     d = datetime.fromisoformat(str(r.get("Date"))).date()
                 except Exception:
                     continue
-                if d >= week_ago and str(r.get("Discord ID")) == str(discord_id) and str(r.get("Item ID")) == str(item_id):
-                    try:
-                        total += int(r.get("Quantity", 0))
-                    except Exception:
-                        pass
+                if d < week_ago:
+                    continue
+                if str(r.get("Discord ID")) != str(discord_id):
+                    continue
+                if str(r.get("Item ID")) != str(item_id):
+                    continue
+                try:
+                    total += int(r.get("Quantity", 0))
+                except Exception:
+                    pass
         return total
 
-    # ---------- INVENTORY WRITES ----------
-    async def add_inventory_item(self, name: str, category: str, price_cp: int, weekly_max: int, stock: int, note: str, for_sale: bool, recipe_id: str = "") -> str:
-        item_id = await asyncio.to_thread(self._ensure_unique_item_id, _slugify(name))
-        row = [item_id, name, category, bool(for_sale), int(price_cp), int(weekly_max), int(stock), note, recipe_id]
+    # ---------------- Writes used by admin helpers (optional) ----------------
+
+    async def add_inventory_item(
+        self,
+        name: str,
+        category: str,
+        price_cp: int,
+        weekly_max: int,
+        stock: int,
+        note: str,
+        for_sale: bool,
+        recipe_id: str = "",
+    ) -> str:
+        """
+        Legacy helper: append a new row to Inventory.
+        Not used in the new price-sync flow, but kept for convenience.
+        """
+        # Make a simple slug id (ensure unique by appending -NN if needed)
+        base = "".join(c if c.isalnum() else "-" for c in name.lower()).strip("-") or "item"
+        rows = self.inventory_ws.get_all_records()
+        existing = {str(r.get("Item ID") or "").strip() for r in rows}
+        candidate = base
+        n = 1
+        while candidate in existing:
+            candidate = f"{base}-{n:02d}"
+            n += 1
+
+        row = [
+            candidate,
+            name,
+            category,
+            bool(for_sale),
+            int(price_cp),
+            int(weekly_max),
+            int(stock),
+            note,
+            recipe_id,
+        ]
         async with self.lock:
             self.inventory_ws.append_row(row)
-            # invalidate storefront cache (Storefront query depends on Inventory)
-            self._storefront_cache = None
-        return item_id
-
-    def _ensure_unique_item_id(self, base: str) -> str:
-        rows = self.inventory_ws.get_all_records()
-        ids = {str(r.get("Item ID")).strip() for r in rows if str(r.get("Item ID")).strip()}
-        candidate = base
-        i = 1
-        while candidate in ids:
-            candidate = f"{base}-{i:02d}"
-            i += 1
         return candidate
 
     async def restock_item(self, item_id_or_name: str, qty: int) -> int:
-        """Increase Current Stock by qty. Returns new stock."""
+        """
+        Increment Current Stock by qty for a given Item ID or Name.
+        Uses update_acell for scalar-safe write.
+        """
         async with self.lock:
             header = self.inventory_ws.row_values(1)
-            stock_col = header.index("Current Stock")+1
+            stock_col = header.index("Current Stock") + 1
             try:
-                cell = self.inventory_ws.find(item_id_or_name)
+                cell = self.inventory_ws.find(item_id_or_name)  # Item ID or Name
             except Exception:
                 cell = None
             if not cell:
                 raise ValueError("Item not found in Inventory")
-            a1 = rowcol_to_a1(cell.row, stock_col)
-            current = int(self.inventory_ws.acell(a1).value or 0)
-            new_stock = current + int(qty)
-            self.inventory_ws.update(a1, new_stock)
-            # bust cache so storefront reflects new stock
-            self._storefront_cache = None
-            return new_stock
 
-    # ---------- ORDERS ----------
-    async def append_active_request(self, discord_id, discord_name, item, qty, purpose, ticket_id):
-        total = int(item["price_cp"]) * int(qty)
+            a1 = rowcol_to_a1(cell.row, stock_col)
+            try:
+                current = int(self.inventory_ws.acell(a1).value or 0)
+            except Exception:
+                current = 0
+            new_val = max(0, current + int(qty))
+            # IMPORTANT: scalar write uses update_acell to avoid APIError "Invalid value at 'data.values'"
+            self.inventory_ws.update_acell(a1, new_val)
+            return new_val
+
+    # ---------------- New flow: write on fulfill/cancel only ----------------
+
+    async def log_lines_to_requests(
+        self,
+        *,
+        lines: List[Dict[str, Any]],
+        discord_id: int,
+        discord_name: str,
+        ticket_id: int,
+        status: str,
+        assigned_to: str,
+        decrement_stock: bool,
+    ) -> None:
+        """
+        Append order lines to Requests_Log with given status (Fulfilled/Cancelled),
+        and optionally decrement Inventory.Current Stock. All operations are done
+        under a single async lock.
+        Each line dict is expected to contain: item_id, name, qty, price_cp.
+        """
+        async with self.lock:
+            for ln in lines:
+                name = str(ln.get("name") or "")
+                item_id = str(ln.get("item_id") or "")
+                qty = int(ln.get("qty") or 0)
+                price_cp = int(ln.get("price_cp") or 0)
+                total_cp = qty * price_cp
+
+                # 1) Append a log row
+                self.req_log_ws.append_row(
+                    [
+                        date.today().isoformat(),  # Date
+                        str(discord_id),  # Discord ID
+                        str(discord_name),  # Discord Name
+                        item_id,  # Item ID
+                        name,  # Name
+                        qty,  # Quantity
+                        price_cp,  # Price (cp)
+                        total_cp,  # Total (cp)
+                        "",  # Purpose (left blank here)
+                        str(ticket_id),  # Ticket ID (order message id)
+                        status,  # Status
+                        assigned_to,  # Assigned To
+                    ]
+                )
+
+                # 2) Update stock if requested
+                if decrement_stock and item_id:
+                    try:
+                        cell = self.inventory_ws.find(item_id)  # find by Item ID
+                        header = self.inventory_ws.row_values(1)
+                        stock_col = header.index("Current Stock") + 1
+                        a1 = gspread.utils.rowcol_to_a1(cell.row, stock_col)
+                        try:
+                            current = int(self.inventory_ws.acell(a1).value or 0)
+                        except Exception:
+                            current = 0
+                        new_val = max(0, current - qty)
+                        # IMPORTANT: scalar-safe write
+                        self.inventory_ws.update_acell(a1, new_val)
+                    except Exception:
+                        # If an item isn't found or update fails, continue processing other lines.
+                        pass
+
+    # ---------------- Legacy helpers kept (not used in new SQLite flow) ----------------
+
+    async def append_active_request(
+        self, discord_id, discord_name, item, qty, purpose, ticket_id
+    ):
+        """
+        Legacy helper to append to Requests_Active; not used in the new design.
+        Kept for compatibility with earlier cogs.
+        """
+        total = int(item.get("price_cp", 0)) * int(qty)
         row = [
-            date.today().isoformat(),
-            str(discord_id),
-            str(discord_name),
-            item["item_id"],
-            item["name"],
-            int(qty),
-            int(item["price_cp"]),
-            total,
-            purpose,
-            str(ticket_id),
-            "Active",
-            ""
+            date.today().isoformat(),  # Date
+            str(discord_id),  # Discord ID
+            str(discord_name),  # Discord Name
+            item.get("item_id", ""),  # Item ID
+            item.get("name", ""),  # Name
+            int(qty),  # Quantity
+            int(item.get("price_cp", 0)),  # Price (cp)
+            total,  # Total (cp)
+            purpose or "",  # Purpose
+            str(ticket_id),  # Ticket ID
+            "Active",  # Status
+            "",  # Assigned To
         ]
         async with self.lock:
             self.req_active_ws.append_row(row)
 
-    async def fulfill_request_and_decrement_stock(self, active_row_index: int, assigned_to: str):
+    async def fulfill_all_by_ticket(self, ticket_id: str, assigned_to: str) -> int:
+        """
+        Legacy helper: move all Active rows with Ticket ID -> Log with Status=Fulfilled
+        AND decrement stock per line. Kept for compatibility.
+        """
+        records = self.req_active_ws.get_all_records()
+        # row indices in sheet start at 2 (after headers)
+        targets = [
+            idx
+            for idx, r in enumerate(records, start=2)
+            if str(r.get("Ticket ID")) == str(ticket_id)
+            and str(r.get("Status")).lower() == "active"
+        ]
+        count = 0
+        for row_index in sorted(targets, reverse=True):
+            await self._fulfill_row_index(row_index, assigned_to)
+            count += 1
+        return count
+
+    async def cancel_all_by_ticket(self, ticket_id: str, assigned_to: str) -> int:
+        """
+        Legacy helper: move all Active rows with Ticket ID -> Log with Status=Cancelled (no stock change).
+        """
+        records = self.req_active_ws.get_all_records()
+        targets = [
+            idx
+            for idx, r in enumerate(records, start=2)
+            if str(r.get("Ticket ID")) == str(ticket_id)
+            and str(r.get("Status")).lower() == "active"
+        ]
+        count = 0
+        for row_index in sorted(targets, reverse=True):
+            await self._move_row_to_log(row_index, "Cancelled", assigned_to)
+            count += 1
+        return count
+
+    async def _fulfill_row_index(self, active_row_index: int, assigned_to: str) -> None:
+        """Move a single Active row to Log as Fulfilled and decrement stock."""
         async with self.lock:
             row_vals = self.req_active_ws.row_values(active_row_index)
+            # Ensure columns exist
             while len(row_vals) < 12:
                 row_vals.append("")
-            row_vals[10] = "Fulfilled"   # Status
-            row_vals[11] = assigned_to   # Assigned To
+            row_vals[10] = "Fulfilled"
+            row_vals[11] = assigned_to
             self.req_log_ws.append_row(row_vals)
             self.req_active_ws.delete_rows(active_row_index)
 
-            # decrement stock by Quantity for Item ID
+            # Decrement stock by Quantity for Item ID
             item_id = row_vals[3]
-            qty = int(row_vals[5])
-            header = self.inventory_ws.row_values(1)
-            id_col = header.index("Item ID")+1
-            stock_col = header.index("Current Stock")+1
-            cell = self.inventory_ws.find(item_id)
-            if cell:
-                a1 = rowcol_to_a1(cell.row, stock_col)
-                current = int(self.inventory_ws.acell(a1).value or 0)
-                self.inventory_ws.update_acell(a1, max(0, current - qty))
-                self._storefront_cache = None  # stock changed
+            try:
+                qty = int(row_vals[5])
+            except Exception:
+                qty = 0
+            if item_id and qty:
+                try:
+                    header = self.inventory_ws.row_values(1)
+                    stock_col = header.index("Current Stock") + 1
+                    cell = self.inventory_ws.find(item_id)
+                    if cell:
+                        a1 = rowcol_to_a1(cell.row, stock_col)
+                        try:
+                            current = int(self.inventory_ws.acell(a1).value or 0)
+                        except Exception:
+                            current = 0
+                        self.inventory_ws.update_acell(a1, max(0, current - qty))
+                except Exception:
+                    pass
 
-    async def move_request_to_log(self, active_row_index: int, new_status: str, assigned_to: str):
+    async def _move_row_to_log(self, active_row_index: int, new_status: str, assigned_to: str) -> None:
+        """Move a single Active row to Log with the provided status string."""
         async with self.lock:
             row_vals = self.req_active_ws.row_values(active_row_index)
             while len(row_vals) < 12:
@@ -196,22 +359,3 @@ class SheetManager:
             row_vals[11] = assigned_to
             self.req_log_ws.append_row(row_vals)
             self.req_active_ws.delete_rows(active_row_index)
-
-    async def fulfill_all_by_ticket(self, ticket_id: str, assigned_to: str) -> int:
-        """Fulfill all Active rows for a given ticket id. Returns count."""
-        records = self.req_active_ws.get_all_records()
-        # Collect row indices (2-based) then process descending to keep indices valid
-        targets = [idx for idx, r in enumerate(records, start=2)
-                   if str(r.get("Ticket ID")) == str(ticket_id) and str(r.get("Status")).lower() == "active"]
-        for row_index in sorted(targets, reverse=True):
-            await self.fulfill_request_and_decrement_stock(row_index, assigned_to)
-        return len(targets)
-
-    async def cancel_all_by_ticket(self, ticket_id: str, assigned_to: str) -> int:
-        """Cancel all Active rows for a given ticket id. Returns count."""
-        records = self.req_active_ws.get_all_records()
-        targets = [idx for idx, r in enumerate(records, start=2)
-                   if str(r.get("Ticket ID")) == str(ticket_id) and str(r.get("Status")).lower() == "active"]
-        for row_index in sorted(targets, reverse=True):
-            await self.move_request_to_log(row_index, "Cancelled", assigned_to)
-        return len(targets)
