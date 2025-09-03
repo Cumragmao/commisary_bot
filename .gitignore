@@ -1,4 +1,37 @@
-data/commisary.db-shm
+# Python bytecode/cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Test/coverage caches
+.pytest_cache/
+.coverage*
+htmlcov/
+
+# Type checker caches
+.mypy_cache/
+.pytype/
+.ruff_cache/
+
+# Environments
+.env
+.venv/
+venv/
+env/
+
+# Editors/OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# SQLite and DB artifacts
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+data/commisary.db
 data/commisary.db-shm
 data/commisary.db-wal
-*.db-wal
