@@ -288,16 +288,35 @@ class DB:
     async def create_order_from_cart(self, user_id: int, message_id: int) -> Optional[int]:
         def _create():
             conn = self._connect()
+            # Ensure there is a cart to convert
             cur = conn.execute("SELECT cart_id FROM carts WHERE user_id=?", (user_id,))
             cart = cur.fetchone()
             if not cart:
                 return None
             cart_id = int(cart["cart_id"])
-            cur2 = conn.execute(
-                "INSERT INTO orders(user_id, message_id, status) VALUES(?, ?, 'open')",
-                (user_id, message_id),
+
+            # If an open order already exists, reuse it and update its message_id.
+            cur_existing = conn.execute(
+                "SELECT order_id FROM orders WHERE user_id=? AND status='open' ORDER BY created_at LIMIT 1",
+                (user_id,),
             )
-            order_id = int(cur2.lastrowid)
+            existing = cur_existing.fetchone()
+            if existing:
+                order_id = int(existing["order_id"]) if isinstance(existing, sqlite3.Row) else int(existing[0])
+                # Point the open order at the latest ticket message
+                conn.execute(
+                    "UPDATE orders SET message_id=? WHERE order_id=?",
+                    (message_id, order_id),
+                )
+            else:
+                # Create a fresh open order
+                cur2 = conn.execute(
+                    "INSERT INTO orders(user_id, message_id, status) VALUES(?, ?, 'open')",
+                    (user_id, message_id),
+                )
+                order_id = int(cur2.lastrowid)
+
+            # Move cart lines into order_lines
             conn.execute(
                 """
                 INSERT INTO order_lines(order_id,item_id,name,qty,price_cp,purpose)
@@ -306,6 +325,7 @@ class DB:
                 """,
                 (order_id, cart_id),
             )
+            # Clear the cart
             conn.execute("DELETE FROM cart_lines WHERE cart_id=?", (cart_id,))
             conn.execute("DELETE FROM carts WHERE cart_id=?", (cart_id,))
             conn.commit()
