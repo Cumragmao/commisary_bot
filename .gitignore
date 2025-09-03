@@ -1,0 +1,4 @@
+data/commisary.db-shm
+data/commisary.db-shm
+data/commisary.db-wal
+*.db-wal
