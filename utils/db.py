@@ -61,6 +61,20 @@ CREATE INDEX IF NOT EXISTS idx_lines_order ON order_lines(order_id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_carts_user ON carts(user_id);
 CREATE INDEX IF NOT EXISTS idx_cart_lines_cart ON cart_lines(cart_id);
+
+-- Characters and user settings
+CREATE TABLE IF NOT EXISTS characters (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL,
+  name       TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+  UNIQUE(user_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS user_settings (
+  user_id INTEGER PRIMARY KEY,
+  active_character TEXT NOT NULL DEFAULT ''
+);
 """
 
 class DB:
@@ -331,6 +345,58 @@ class DB:
             conn.commit()
             return order_id
         return await self._run(_create)
+
+    # ---------- characters ----------
+    async def add_character(self, user_id: int, name: str) -> None:
+        def _add():
+            conn = self._connect()
+            conn.execute(
+                "INSERT OR IGNORE INTO characters(user_id, name) VALUES(?, ?)",
+                (user_id, name.strip()),
+            )
+            # If no active character set, set this one
+            conn.execute(
+                "INSERT INTO user_settings(user_id, active_character) VALUES(?, ?)\n                 ON CONFLICT(user_id) DO UPDATE SET active_character = CASE\n                   WHEN user_settings.active_character = '' THEN excluded.active_character\n                   ELSE user_settings.active_character END",
+                (user_id, name.strip()),
+            )
+            conn.commit()
+        await self._run(_add)
+
+    async def list_characters(self, user_id: int) -> List[str]:
+        def _list():
+            conn = self._connect()
+            cur = conn.execute(
+                "SELECT name FROM characters WHERE user_id=? ORDER BY name COLLATE NOCASE",
+                (user_id,),
+            )
+            return [r[0] for r in cur.fetchall()]
+        return await self._run(_list)
+
+    async def get_active_character(self, user_id: int) -> str:
+        def _get():
+            conn = self._connect()
+            cur = conn.execute(
+                "SELECT active_character FROM user_settings WHERE user_id=?",
+                (user_id,),
+            )
+            row = cur.fetchone()
+            return str(row[0]) if row and row[0] else ""
+        return await self._run(_get)
+
+    async def set_active_character(self, user_id: int, name: str) -> None:
+        def _set():
+            conn = self._connect()
+            # Ensure it exists
+            conn.execute(
+                "INSERT OR IGNORE INTO characters(user_id, name) VALUES(?, ?)",
+                (user_id, name.strip()),
+            )
+            conn.execute(
+                "INSERT INTO user_settings(user_id, active_character) VALUES(?, ?)\n                 ON CONFLICT(user_id) DO UPDATE SET active_character=excluded.active_character",
+                (user_id, name.strip()),
+            )
+            conn.commit()
+        await self._run(_set)
 
     # ---------- orders ----------
     async def get_order_by_message(self, message_id: int) -> Optional[Dict[str, Any]]:

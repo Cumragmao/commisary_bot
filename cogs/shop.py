@@ -2,6 +2,7 @@
 
 import os
 import asyncio
+from datetime import datetime, timezone
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -56,6 +57,14 @@ class TicketActions(discord.ui.View):
         )
 
         await self.cog.db.close_order(order_id, "fulfilled")
+        # Edit the ticket embed and remove buttons so it can't be double-processed
+        try:
+            emb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order")
+            ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            emb.add_field(name="Status", value=f"Fulfilled by {i.user} at {ts}", inline=False)
+            await i.message.edit(embed=emb, view=None)
+        except Exception:
+            pass
         await i.followup.send("✅ Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
 
     @discord.ui.button(style=discord.ButtonStyle.danger, label="Cancel", custom_id="order_cancel")
@@ -81,6 +90,14 @@ class TicketActions(discord.ui.View):
         )
 
         await self.cog.db.close_order(order_id, "cancelled")
+        # Edit the ticket embed and remove buttons so it can't be double-processed
+        try:
+            emb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order")
+            ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            emb.add_field(name="Status", value=f"Cancelled by {i.user} at {ts}", inline=False)
+            await i.message.edit(embed=emb, view=None)
+        except Exception:
+            pass
         await i.followup.send("🛑 Cancelled. Logged to Sheets.", ephemeral=True)
 
 
@@ -149,6 +166,8 @@ class ShopCog(commands.Cog):
 
     async def _render_panel(self, user: discord.abc.User) -> tuple[discord.Embed, discord.ui.View]:
         items = await self.db.get_storefront()
+        active_char = await self.db.get_active_character(user.id)
+        chars = await self.db.list_characters(user.id)
         cart_info = await self.db.get_cart(user.id)
         lines = cart_info.get("lines", [])
 
@@ -167,9 +186,29 @@ class ShopCog(commands.Cog):
             cart_desc += f"\n\n**Total:** {self.sheet.format_cp(total)}"
         else:
             cart_desc = "*(empty)*"
+        if active_char:
+            cart_desc += f"\n\nSending to Character: {active_char}"
         embed.add_field(name="Your Cart", value=cart_desc, inline=False)
 
         view = discord.ui.View(timeout=300)
+
+        # Character selector (if any stored)
+        if chars:
+            char_options = [
+                discord.SelectOption(label=name[:100], value=name)
+                for name in chars[:25]
+            ]
+            ph = active_char or "Choose Character"
+            char_select = discord.ui.Select(placeholder=ph, options=char_options)
+
+            async def on_pick_char(i: discord.Interaction):
+                await i.response.defer(ephemeral=True)
+                await self.db.set_active_character(i.user.id, char_select.values[0])
+                embed2, view2 = await self._render_panel(i.user)
+                await self._edit_panel(i, embed2, view2)
+
+            char_select.callback = on_pick_char
+            view.add_item(char_select)
 
         if items:
             options = []
@@ -334,6 +373,9 @@ class ShopCog(commands.Cog):
             )
             total = sum(int(ln["qty"]) * int(ln["price_cp"]) for ln in lines_now)
             desc += f"\n\n**Total:** {self.sheet.format_cp(total)}"
+            active_now = await self.db.get_active_character(i.user.id)
+            if active_now:
+                desc += f"\n**Character:** {active_now}"
             order_embed = discord.Embed(
                 title=f"Order — {i.user}", description=desc, color=discord.Color.orange()
             )
@@ -346,8 +388,34 @@ class ShopCog(commands.Cog):
 
         btn_clear.callback = on_clear
         btn_order.callback = on_order
+        
+        async def on_add_char(i: discord.Interaction):
+            class AddCharModal(discord.ui.Modal, title="Add Character"):
+                def __init__(self, cog: "ShopCog"):
+                    super().__init__(timeout=300)
+                    self.cog = cog
+                    self.name = discord.ui.TextInput(label="Character Name", max_length=64)
+                    self.add_item(self.name)
+
+                async def on_submit(self, mi: discord.Interaction):
+                    await mi.response.defer(ephemeral=True)
+                    name = str(self.name.value).strip()
+                    if not name:
+                        return await mi.followup.send("Name cannot be empty.", ephemeral=True)
+                    await self.cog.db.add_character(mi.user.id, name)
+                    await self.cog.db.set_active_character(mi.user.id, name)
+                    embed2, view2 = await self.cog._render_panel(mi.user)
+                    await self.cog._edit_panel(mi, embed2, view2)
+
+            await i.response.send_modal(AddCharModal(self))
+
+        btn_add_char = discord.ui.Button(
+            label="Add New Char", style=discord.ButtonStyle.primary, custom_id="add_char", row=row
+        )
+        btn_add_char.callback = on_add_char
         view.add_item(btn_clear)
         view.add_item(btn_order)
+        view.add_item(btn_add_char)
 
         return embed, view
 
