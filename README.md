@@ -1,2 +1,3 @@
-# commisary_bot
-A Discord bot to handle a WoW guild consumable transactions that is interacting with the Google Sheets API
+# Stonewall Commisary Bot — v2
+
+Workbook-aligned and admin-ready.
