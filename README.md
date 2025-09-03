@@ -2,8 +2,8 @@
 
 ### ✅ Done
 - Single “shop panel” per user (edits in-place; no message spam).
-- Cart lives in the panel with add/remove/quantity controls.
-- Orders channel: single message per order (no threads), created only when “Order Items” is clicked.
+- Orders channel: single message per order (no threads).
+- Cart UX + quantity modal.
 - Basic fulfill/cancel buttons.
 
 ### 🚧 In Progress

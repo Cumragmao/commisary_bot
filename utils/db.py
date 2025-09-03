@@ -36,31 +36,11 @@ CREATE TABLE IF NOT EXISTS order_lines (
   FOREIGN KEY(order_id) REFERENCES orders(order_id)
 );
 
-CREATE TABLE IF NOT EXISTS carts (
-  cart_id    INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id    INTEGER NOT NULL UNIQUE,
-  updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
-);
-
-CREATE TABLE IF NOT EXISTS cart_lines (
-  id        INTEGER PRIMARY KEY AUTOINCREMENT,
-  cart_id   INTEGER NOT NULL,
-  item_id   TEXT NOT NULL,
-  name      TEXT NOT NULL,
-  qty       INTEGER NOT NULL,
-  price_cp  INTEGER NOT NULL,
-  purpose   TEXT NOT NULL DEFAULT '',
-  FOREIGN KEY(cart_id) REFERENCES carts(cart_id)
-);
-
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_user_open
   ON orders(user_id)
   WHERE status = 'open';
 
 CREATE INDEX IF NOT EXISTS idx_lines_order ON order_lines(order_id);
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_carts_user ON carts(user_id);
-CREATE INDEX IF NOT EXISTS idx_cart_lines_cart ON cart_lines(cart_id);
 """
 
 class DB:
@@ -128,37 +108,18 @@ class DB:
             r = cur.fetchone()
             return dict(r) if r else None
         return await self._run(_fetch)
-    # ---------- carts ----------
-    async def get_or_create_cart(self, user_id: int) -> int:
-        def _get():
-            conn = self._connect()
-            cur = conn.execute(
-                """
-                INSERT INTO carts(user_id, updated_at) VALUES(?, strftime('%s','now'))
-                ON CONFLICT(user_id) DO UPDATE SET updated_at=excluded.updated_at
-                RETURNING cart_id
-                """,
-                (user_id,),
-            )
-            conn.commit()
-            return int(cur.fetchone()[0])
-        return await self._run(_get)
 
-    async def get_cart(self, user_id: int) -> Dict[str, Any]:
+    # ---------- orders ----------
+    async def get_open_order_for_user(self, user_id: int) -> Optional[Dict[str, Any]]:
         def _fetch():
             conn = self._connect()
-            cur = conn.execute("SELECT * FROM carts WHERE user_id=?", (user_id,))
-            cart = cur.fetchone()
-            if not cart:
-                return {"cart": None, "lines": []}
-            cart_id = int(cart["cart_id"])
-            cur2 = conn.execute(
-                "SELECT * FROM cart_lines WHERE cart_id=? ORDER BY id", (cart_id,)
-            )
-            lines = [dict(r) for r in cur2.fetchall()]
-            return {"cart": dict(cart), "lines": lines}
+            cur = conn.execute("SELECT * FROM orders WHERE user_id=? AND status='open' LIMIT 1", (user_id,))
+            r = cur.fetchone()
+            return dict(r) if r else None
         return await self._run(_fetch)
 
+<<<<<<< ours
+<<<<<<< ours
     async def add_to_cart(
         self,
         user_id: int,
@@ -259,6 +220,90 @@ class DB:
             return int(cur.fetchone()["total"])
         return await self._run(_sum)
 
+=======
+    async def user_item_pending_qty(self, user_id: int, item_id: str) -> int:
+        """Return total quantity of an item in the user's cart plus open orders."""
+        def _sum():
+=======
+    async def create_order(self, user_id: int, message_id: int) -> int:
+        def _insert():
+>>>>>>> theirs
+            conn = self._connect()
+            cur = conn.execute("INSERT INTO orders(user_id, message_id, status) VALUES(?, ?, 'open')",
+                               (user_id, message_id))
+            conn.commit()
+            return cur.lastrowid
+        return await self._run(_insert)
+
+<<<<<<< ours
+    async def update_cart_qty(self, user_id: int, line_id: int, new_qty: int) -> None:
+        def _update():
+            conn = self._connect()
+            cur = conn.execute("SELECT cart_id FROM carts WHERE user_id=?", (user_id,))
+            cart = cur.fetchone()
+            if not cart:
+                return
+            cart_id = int(cart["cart_id"])
+            if int(new_qty) <= 0:
+                conn.execute(
+                    "DELETE FROM cart_lines WHERE id=? AND cart_id=?", (line_id, cart_id)
+                )
+            else:
+                conn.execute(
+                    "UPDATE cart_lines SET qty=? WHERE id=? AND cart_id=?",
+                    (int(new_qty), line_id, cart_id),
+                )
+            conn.execute(
+                "UPDATE carts SET updated_at=strftime('%s','now') WHERE cart_id=?",
+                (cart_id,),
+            )
+            conn.commit()
+        await self._run(_update)
+
+    async def remove_cart_line(self, user_id: int, line_id: int) -> None:
+        def _remove():
+            conn = self._connect()
+            cur = conn.execute("SELECT cart_id FROM carts WHERE user_id=?", (user_id,))
+            cart = cur.fetchone()
+            if not cart:
+                return
+            cart_id = int(cart["cart_id"])
+            conn.execute("DELETE FROM cart_lines WHERE id=? AND cart_id=?", (line_id, cart_id))
+            conn.execute(
+                "UPDATE carts SET updated_at=strftime('%s','now') WHERE cart_id=?",
+                (cart_id,),
+            )
+            conn.commit()
+        await self._run(_remove)
+
+    async def clear_cart(self, user_id: int) -> None:
+        def _clear():
+            conn = self._connect()
+            cur = conn.execute("SELECT cart_id FROM carts WHERE user_id=?", (user_id,))
+            cart = cur.fetchone()
+            if not cart:
+                return
+            cart_id = int(cart["cart_id"])
+            conn.execute("DELETE FROM cart_lines WHERE cart_id=?", (cart_id,))
+            conn.execute("DELETE FROM carts WHERE cart_id=?", (cart_id,))
+            conn.commit()
+        await self._run(_clear)
+
+    async def cart_total_cp(self, user_id: int) -> int:
+        def _sum():
+            conn = self._connect()
+            cur = conn.execute(
+                """
+                SELECT COALESCE(SUM(qty*price_cp),0) AS total
+                FROM cart_lines
+                WHERE cart_id = (SELECT cart_id FROM carts WHERE user_id=?)
+                """,
+                (user_id,),
+            )
+            return int(cur.fetchone()["total"])
+        return await self._run(_sum)
+
+>>>>>>> theirs
     async def create_order_from_cart(self, user_id: int, message_id: int) -> Optional[int]:
         def _create():
             conn = self._connect()
@@ -287,6 +332,8 @@ class DB:
         return await self._run(_create)
 
     # ---------- orders ----------
+=======
+>>>>>>> theirs
     async def get_order_by_message(self, message_id: int) -> Optional[Dict[str, Any]]:
         def _fetch():
             conn = self._connect()
@@ -294,6 +341,17 @@ class DB:
             r = cur.fetchone()
             return dict(r) if r else None
         return await self._run(_fetch)
+
+    async def add_line(self, order_id: int, item_id: str, name: str, qty: int, price_cp: int, purpose: str = "") -> int:
+        def _insert():
+            conn = self._connect()
+            cur = conn.execute(
+                "INSERT INTO order_lines(order_id,item_id,name,qty,price_cp,purpose) VALUES(?,?,?,?,?,?)",
+                (order_id, item_id, name, int(qty), int(price_cp), purpose or "")
+            )
+            conn.commit()
+            return cur.lastrowid
+        return await self._run(_insert)
 
     async def get_lines(self, order_id: int) -> List[Dict[str, Any]]:
         def _fetch():
