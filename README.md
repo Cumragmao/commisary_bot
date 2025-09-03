@@ -1,20 +1,20 @@
 ## Workplan
 
 ### ✅ Done
-- Google Sheets integration via `gspread` (service account).
-- New workbook schema: **Inventory**, **Storefront**, **Requests_Active**, **Requests_Log**, **RecipeData**, **Materials**, **Config**.
-- Storefront UI: `/shop` with dropdown built from **Storefront** (cached, fast).
-- Quantity modal + weekly-cap + stock validation (7-day window).
-- Per-user cart, formatted prices, cart summary.
-- Checkout: creates message + thread in `ORDERS_CHANNEL_ID`.
-- Writes each cart line to **Requests_Active** with `Ticket ID` = thread id.
-- Shopkeeper actions in ticket: **Fulfill** (moves to Log + decrements stock), **Cancel** (moves to Log).
+- Single “shop panel” per user (edits in-place; no message spam).
+- Orders channel: single message per order (no threads).
+- Cart UX + quantity modal.
+- Basic fulfill/cancel buttons.
+
+### 🚧 In Progress
+- Switch panel data to **SQLite** (fast local store).
+- Add `/shopkeeper sync_prices` to pull price list from Sheets (no stock).
+- Keep active orders entirely in SQLite; append lines when users return later.
 
 ### 🔜 Next
-- Persistent TicketActions view across restarts.
-- Cart editing (remove line / change qty) before checkout.
-- Category filter + pagination if >25 items.
-- Auto-price from RecipeData + Materials (cost calc + markup).
-- Staff notifications (ping Shopkeeper role on new tickets).
-- Admin commands: set weekly max, toggle for sale, edit note, set price.
-- Observability: error logging to a staff channel.
+- Fulfill: one-shot Google call → write to `Requests_Log` (+ decrement stock), then close local order.
+- Cancel: write cancelled row (or local-only if we decide).
+- Soft weekly caps from local DB; hard caps validated at fulfill.
+- `/shopkeeper set_price`, optional `/shopkeeper push_prices`.
+- Error retries + `/shopkeeper retry_fulfill`.
+- Observability: log channel for errors/sync results.

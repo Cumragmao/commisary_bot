@@ -184,7 +184,7 @@ class SheetManager:
             if cell:
                 a1 = rowcol_to_a1(cell.row, stock_col)
                 current = int(self.inventory_ws.acell(a1).value or 0)
-                self.inventory_ws.update(a1, max(0, current - qty))
+                self.inventory_ws.update_acell(a1, max(0, current - qty))
                 self._storefront_cache = None  # stock changed
 
     async def move_request_to_log(self, active_row_index: int, new_status: str, assigned_to: str):
