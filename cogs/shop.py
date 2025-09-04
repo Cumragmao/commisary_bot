@@ -203,10 +203,9 @@ class ShopCog(commands.Cog):
             char_select = discord.ui.Select(placeholder=ph, options=char_options, row=0)
 
             async def on_pick_char(i: discord.Interaction):
+                # Set active character silently without re-rendering
                 await i.response.defer(ephemeral=True)
                 await self.db.set_active_character(i.user.id, char_select.values[0])
-                embed2, view2 = await self._render_panel(i.user)
-                await self._edit_panel(i, embed2, view2)
 
             char_select.callback = on_pick_char
             view.add_item(char_select)
@@ -244,26 +243,26 @@ class ShopCog(commands.Cog):
                         self.qty = discord.ui.TextInput(
                             label="Quantity", placeholder="e.g., 1", required=True, min_length=1, max_length=4
                         )
-                        self.purpose = discord.ui.TextInput(
-                            label="Purpose (optional)",
-                            style=discord.TextStyle.paragraph,
-                            required=False,
-                        )
                         self.add_item(self.qty)
-                        self.add_item(self.purpose)
 
                     async def on_submit(self, mi: discord.Interaction):
                         await mi.response.defer(ephemeral=True)
                         try:
                             qty = int(float(self.qty.value))
                             if qty <= 0:
-                                return await mi.followup.send(
+                                await mi.followup.send(
                                     "Quantity must be a positive number.", ephemeral=True
                                 )
+                                embed2, view2 = await self.cog._render_panel(mi.user)
+                                await self.cog._edit_panel(mi, embed2, view2)
+                                return
                         except Exception:
-                            return await mi.followup.send(
+                            await mi.followup.send(
                                 "Quantity must be a number.", ephemeral=True
                             )
+                            embed2, view2 = await self.cog._render_panel(mi.user)
+                            await self.cog._edit_panel(mi, embed2, view2)
+                            return
 
                         max_qty = int(item.get("weekly_max") or 0)
                         if max_qty > 0:
@@ -271,10 +270,13 @@ class ShopCog(commands.Cog):
                                 mi.user.id, item["item_id"]
                             )
                             if pending + qty > max_qty:
-                                return await mi.followup.send(
+                                await mi.followup.send(
                                     f"Weekly limit for {item['name']} is {max_qty}. You have {pending} pending.",
                                     ephemeral=True,
                                 )
+                                embed2, view2 = await self.cog._render_panel(mi.user)
+                                await self.cog._edit_panel(mi, embed2, view2)
+                                return
 
                         await self.cog.db.add_to_cart(
                             mi.user.id,
@@ -282,7 +284,7 @@ class ShopCog(commands.Cog):
                             item["name"],
                             qty,
                             int(item["price_cp"]),
-                            purpose=str(self.purpose.value or ""),
+                            purpose="",
                         )
 
                         embed2, view2 = await self.cog._render_panel(mi.user)
@@ -364,6 +366,21 @@ class ShopCog(commands.Cog):
             order_msg = await channel.send(embed=order_embed)
             await self.db.create_order_from_cart(i.user.id, order_msg.id)
             await order_msg.edit(view=TicketActions(self))
+            # Confirm to user and optionally create a private thread for tracking
+            try:
+                await i.followup.send("✅ Order sent.", ephemeral=True)
+            except Exception:
+                pass
+            try:
+                thread_name = f"order-{i.user.name}-{order_msg.id}"
+                thread = await channel.create_thread(name=thread_name, type=discord.ChannelType.private_thread, invitable=False)
+                try:
+                    await thread.add_user(i.user)
+                except Exception:
+                    pass
+                await thread.send(f"Order created by {i.user.mention}. Ticket: {order_msg.jump_url}")
+            except Exception:
+                pass
 
             embed2, view2 = await self._render_panel(i.user)
             await self._edit_panel(i, embed2, view2)
@@ -500,13 +517,11 @@ class ShopCog(commands.Cog):
             char_select = discord.ui.Select(placeholder="Choose a character", options=options, row=0, disabled=True)
 
         async def on_pick(i: discord.Interaction):
+            # Set active character silently; do not re-render to preserve selection
             await i.response.defer(ephemeral=True)
             val = char_select.values[0]
             if val:
                 await self.db.set_active_character(i.user.id, val)
-                # Re-render the manage characters view to reflect the new Active
-                embed2, view2 = await self._render_manage_chars(i.user)
-                await self._edit_panel(i, embed2, view2)
 
         char_select.callback = on_pick
         view.add_item(char_select)
@@ -517,9 +532,11 @@ class ShopCog(commands.Cog):
         btn_back = discord.ui.Button(label="Back to Shop", style=discord.ButtonStyle.secondary, row=4)
 
         async def on_rename(i: discord.Interaction):
-            if not char_select.values or not char_select.values[0]:
+            # Use current selection; if none, fall back to active
+            target = char_select.values[0] if (char_select.values and char_select.values[0]) else (active or "")
+            if not target:
                 return await i.response.send_message("Pick a character first.", ephemeral=True)
-            old = char_select.values[0]
+            old = target
 
             class RenameModal(discord.ui.Modal, title="Rename Character"):
                 def __init__(self, cog: "ShopCog"):
@@ -541,9 +558,10 @@ class ShopCog(commands.Cog):
             await i.response.send_modal(RenameModal(self))
 
         async def on_delete(i: discord.Interaction):
-            if not char_select.values or not char_select.values[0]:
+            # Use current selection; if none, fall back to active
+            target = char_select.values[0] if (char_select.values and char_select.values[0]) else (active or "")
+            if not target:
                 return await i.response.send_message("Pick a character first.", ephemeral=True)
-            target = char_select.values[0]
 
             view_confirm = discord.ui.View(timeout=60)
             b_yes = discord.ui.Button(label="Yes", style=discord.ButtonStyle.danger)

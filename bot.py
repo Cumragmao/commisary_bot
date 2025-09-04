@@ -26,7 +26,10 @@ async def setup_hook():
     await setup_extensions()
     if GUILD_ID:
         guild = discord.Object(id=GUILD_ID)
-        # Ensure new/updated global commands are copied to the guild for instant availability
+        # First, clear any lingering global commands and sync removal to avoid duplicates
+        bot.tree.clear_commands(guild=None)
+        await bot.tree.sync()
+        # Then copy global (extension-defined) commands into the guild and sync for instant availability
         try:
             bot.tree.copy_global_to(guild=guild)
         except Exception:
