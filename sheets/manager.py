@@ -40,19 +40,38 @@ class SheetManager:
 
         # Concurrency guard for write ops
         self.lock = asyncio.Lock()
+        # Cache for CopperPerGold to avoid frequent network calls during UI rendering
+        # Default to 10000 or env override so UI doesn't block on first call
+        try:
+            self._cpg_cache: int | None = int(os.getenv("COPPER_PER_GOLD", "10000"))
+        except Exception:
+            self._cpg_cache = 10000
 
     # ---------------- Config / formatting ----------------
 
     def _cfg_cpg(self) -> int:
-        """CopperPerGold from Config (defaults to 10000)."""
+        """CopperPerGold from Config (defaults to 10000). Uses a simple in-process cache."""
+        # Allow env override for testing
+        try:
+            env_cpg = os.getenv("COPPER_PER_GOLD")
+            if env_cpg:
+                return int(env_cpg)
+        except Exception:
+            pass
+        if self._cpg_cache is not None:
+            return self._cpg_cache
         try:
             rows = self.config_ws.get_all_records()
             for r in rows:
                 if str(r.get("Key")).strip() == "CopperPerGold":
-                    return int(r.get("Value"))
+                    self._cpg_cache = int(r.get("Value"))
+                    return self._cpg_cache
         except Exception:
-            pass
-        return 10000
+            # Cache the default to avoid repeated network attempts during UI building
+            self._cpg_cache = 10000
+            return self._cpg_cache
+        self._cpg_cache = 10000
+        return self._cpg_cache
 
     def format_cp(self, cp: int) -> str:
         """Format copper (int) -> 'Xg Ys' using CopperPerGold."""

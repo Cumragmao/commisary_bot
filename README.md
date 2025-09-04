@@ -17,6 +17,8 @@ Discord bot for an in-server shop with carts and orders, backed by SQLite and sy
 - `GOOGLE_SHEET_NAME`: Sheet to open (default `Stonewall_Commisary`).
 - `GOOGLE_CREDENTIALS_FILE`: Path to service account JSON (default `credentials.json`).
 - `DB_PATH`: SQLite database path (default `data/commisary.db`).
+- `DEBUG_MODE`: If `true`, enables debug-only commands like `/shop_factoryreset`.
+- `COPPER_PER_GOLD`: Optional override for price formatting (default `10000`).
 
 ## Google Sheets Setup
 1. Create a Google Cloud project and a Service Account with the Sheets API enabled.
@@ -32,6 +34,7 @@ Discord bot for an in-server shop with carts and orders, backed by SQLite and sy
 ## Commands
 - `/shop`: Opens a personal, ephemeral shop panel with selectable items, inline cart, and order button.
 - `/shopkeeper_sync_prices`: Pulls storefront data from Sheets into SQLite (names/prices/weeklies; no stock).
+ - `/shop_factoryreset` (debug + shopkeeper only): Wipes local SQLite tables (items, carts, orders, characters).
 
 Planned admin helpers (pending):
 - `/shopkeeper set_price`, optional `/shopkeeper push_prices`.
@@ -43,6 +46,7 @@ Planned admin helpers (pending):
 - **WAL mode**: journal files are ignored by Git.
 - **Weekly caps**: enforced using the local DB; pending = cart + open orders.
 - **Orders**: one Discord message per order with Fulfill/Cancel buttons; actions log to Sheets and optionally decrement stock.
+ - **Character required**: adding to cart and ordering require an active character. Use Manage Characters to add/select.
 
 ## Security
 - Secrets are ignored by Git: `credentials.json` and `.env`.
@@ -50,17 +54,18 @@ Planned admin helpers (pending):
 
 ## Workplan
 ### Done
-- Single shop panel per user (edits in-place; no spam).
-- Inline cart with add/remove/quantity.
-- Orders channel: single message per order; log on fulfill/cancel.
-- Sheets logging and stock decrement on fulfill.
-- SQLite-backed storefront with `/shopkeeper_sync_prices`.
-- Weekly caps enforced from local DB.
+- Merge cleanup, secrets ignore, `.env.example`.
+- Shop subviews (Manage Cart/Characters); removed inline cart buttons.
+- Ticket embed updates and button removal on Fulfill/Cancel.
+- Characters: add/select/rename/delete; active shown + added to ticket.
+- SQLite-backed items/carts/orders; weekly caps enforced.
 
 ### In Progress
-- Keep active orders entirely in SQLite; append when users return later.
+- UI text cleanup (remove mojibake; emoji+text labels).
+- Row layout hardening (fixed rows, consistent controls).
 
 ### Next
-- `/shopkeeper set_price`, optional `/shopkeeper push_prices`.
-- Error retries + `/shopkeeper retry_fulfill`.
-- Observability: log channel for errors/sync results.
+- Add character to Sheets logs.
+- Pagination for long carts/character lists.
+- Observability channel + error reporting.
+- `/shopkeeper set_price` and `push_prices`.

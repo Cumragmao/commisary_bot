@@ -272,6 +272,25 @@ class DB:
             conn.commit()
         await self._run(_remove)
 
+    async def factory_reset(self) -> None:
+        """Dangerous: wipe all user/content tables. Intended for debug-only resets."""
+        def _reset():
+            conn = self._connect()
+            conn.executescript(
+                """
+                DELETE FROM order_lines;
+                DELETE FROM orders;
+                DELETE FROM cart_lines;
+                DELETE FROM carts;
+                DELETE FROM characters;
+                DELETE FROM user_settings;
+                DELETE FROM items;
+                VACUUM;
+                """
+            )
+            conn.commit()
+        await self._run(_reset)
+
     async def clear_cart(self, user_id: int) -> None:
         def _clear():
             conn = self._connect()

@@ -108,6 +108,7 @@ class ShopCog(commands.Cog):
         self.sheet = SheetManager(SHEET_NAME, credentials_file=creds)
         self.db = DB(path=os.getenv("DB_PATH", "data/commisary.db"))
         self.panels: dict[int, int] = {}  # user_id -> ephemeral panel message_id
+        self.debug_mode: bool = str(os.getenv("DEBUG_MODE", "false")).lower() in ("1", "true", "yes", "on")
 
     # ---------- first-run sync ----------
     async def initial_sync(self):
@@ -172,7 +173,7 @@ class ShopCog(commands.Cog):
         lines = cart_info.get("lines", [])
 
         embed = discord.Embed(
-            title="🛒 Stonewall Commisary",
+            title="Stonewall Commisary",
             description="Select an item to add to your cart.",
             color=discord.Color.blurple(),
         )
@@ -217,14 +218,20 @@ class ShopCog(commands.Cog):
                     discord.SelectOption(
                         label=it["name"][:100],
                         value=it["item_id"],
-                        description=
-                        f"{self.sheet.format_cp(int(it['price_cp']))} — Weekly max {int(it.get('weekly_max',0))}"[:100],
+                        description=f"{self.sheet.format_cp(int(it['price_cp']))} | Weekly max {int(it.get('weekly_max',0))}"[:100],
                     )
                 )
             select = discord.ui.Select(placeholder="Choose an item", options=options, row=1)
 
             async def on_pick(i: discord.Interaction):
                 item_id = select.values[0]
+                # Require an active character before adding anything
+                current_active = await self.db.get_active_character(i.user.id)
+                if not current_active:
+                    return await i.response.send_message(
+                        "Please set up a character first (Manage Characters).",
+                        ephemeral=True,
+                    )
                 item = next((x for x in items if x["item_id"] == item_id), None)
                 if not item:
                     return await i.response.send_message("Item not found.", ephemeral=True)
@@ -286,110 +293,11 @@ class ShopCog(commands.Cog):
             select.callback = on_pick
             view.add_item(select)
 
-        for idx, ln in enumerate([]):
-            row = idx + 2
-            btn_plus = discord.ui.Button(
-                label="+", style=discord.ButtonStyle.primary, custom_id=f"cart_inc:{ln['id']}", row=row
-            )
-            btn_minus = discord.ui.Button(
-                label="-", style=discord.ButtonStyle.secondary, custom_id=f"cart_dec:{ln['id']}", row=row
-            )
-            btn_del = discord.ui.Button(
-                emoji="🗑", style=discord.ButtonStyle.danger, custom_id=f"cart_del:{ln['id']}", row=row
-            )
-
-            def make_cb(kind: str, line_id: int):
-                async def cb(i: discord.Interaction):
-                    await i.response.defer(ephemeral=True)
-                    cart_now = await self.db.get_cart(i.user.id)
-                    line = next((x for x in cart_now["lines"] if x["id"] == line_id), None)
-                    if not line:
-                        return await i.followup.send("Line not found.", ephemeral=True)
-                    if kind == "inc":
-                        item = await self.db.get_item_by_id(line["item_id"])
-                        max_qty = int(item.get("weekly_max") or 0) if item else 0
-                        if max_qty > 0:
-                            pending = await self.db.user_item_pending_qty(
-                                i.user.id, line["item_id"]
-                            )
-                            if pending + 1 > max_qty:
-                                return await i.followup.send(
-                                    f"Weekly limit for {line['name']} is {max_qty}.",
-                                    ephemeral=True,
-                                )
-                        new_qty = int(line["qty"]) + 1
-                        await self.db.update_cart_qty(i.user.id, line_id, new_qty)
-                    elif kind == "dec":
-                        new_qty = int(line["qty"]) - 1
-                        await self.db.update_cart_qty(i.user.id, line_id, new_qty)
-                    else:
-                        await self.db.remove_cart_line(i.user.id, line_id)
-                    embed2, view2 = await self._render_panel(i.user)
-                    await self._edit_panel(i, embed2, view2)
-
-                return cb
-
-            btn_plus.callback = make_cb("inc", ln["id"])
-            btn_minus.callback = make_cb("dec", ln["id"])
-            btn_del.callback = make_cb("del", ln["id"])
-            # Replace +/-/delete controls with a single Edit Qty modal button
-            btn_edit = discord.ui.Button(label="Edit Qty", style=discord.ButtonStyle.primary, custom_id=f"cart_edit:{ln['id']}", row=row)
-
-            def make_edit_cb(line_id: int):
-                async def cb(i: discord.Interaction):
-                    class EditQtyModal(discord.ui.Modal, title="Edit Quantity"):
-                        def __init__(self, cog: "ShopCog", line_id: int, current_qty: int, item_id: str, name: str):
-                            super().__init__(timeout=300)
-                            self.cog = cog
-                            self.line_id = line_id
-                            self.item_id = item_id
-                            self.name = name
-                            self.qty = discord.ui.TextInput(
-                                label=f"New quantity for {name}", placeholder=str(current_qty), required=True, min_length=1, max_length=4
-                            )
-                            self.add_item(self.qty)
-
-                        async def on_submit(self, mi: discord.Interaction):
-                            await mi.response.defer(ephemeral=True)
-                            try:
-                                new_qty = int(float(self.qty.value))
-                            except Exception:
-                                return await mi.followup.send("Quantity must be a number.", ephemeral=True)
-                            if new_qty < 0:
-                                return await mi.followup.send("Quantity cannot be negative.", ephemeral=True)
-                            # Enforce weekly max with current line delta considered
-                            item = await self.cog.db.get_item_by_id(self.item_id)
-                            max_qty = int(item.get("weekly_max") or 0) if item else 0
-                            if max_qty > 0 and new_qty > 0:
-                                pending = await self.cog.db.user_item_pending_qty(mi.user.id, self.item_id)
-                                cart_now = await self.cog.db.get_cart(mi.user.id)
-                                existing = next((x for x in cart_now.get("lines", []) if x["id"] == self.line_id), None)
-                                current_qty = int(existing["qty"]) if existing else 0
-                                projected = pending - current_qty + new_qty
-                                if projected > max_qty:
-                                    return await mi.followup.send(
-                                        f"Weekly limit for {self.name} is {max_qty}. You have {pending} pending.",
-                                        ephemeral=True,
-                                    )
-                            await self.cog.db.update_cart_qty(mi.user.id, self.line_id, int(new_qty))
-                            embed2, view2 = await self.cog._render_panel(mi.user)
-                            await self.cog._edit_panel(mi, embed2, view2)
-
-                    cart_now = await self.db.get_cart(i.user.id)
-                    line = next((x for x in cart_now["lines"] if x["id"] == line_id), None)
-                    if not line:
-                        return await i.response.send_message("Line not found.", ephemeral=True)
-                    modal = EditQtyModal(self, line_id, int(line["qty"]), line["item_id"], line["name"])
-                    await i.response.send_modal(modal)
-
-                return cb
-
-            btn_edit.callback = make_edit_cb(ln["id"])
-            view.add_item(btn_edit)
+        # (inline per-line cart controls removed)
 
         # Row 2: navigation buttons to subviews
-        btn_manage_cart = discord.ui.Button(label="Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=2)
-        btn_manage_chars = discord.ui.Button(label="Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=2)
+        btn_manage_cart = discord.ui.Button(label="🛒 Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=2)
+        btn_manage_chars = discord.ui.Button(label="👤 Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=2)
 
         async def on_manage_cart(i: discord.Interaction):
             await i.response.defer(ephemeral=True)
@@ -406,13 +314,12 @@ class ShopCog(commands.Cog):
         view.add_item(btn_manage_cart)
         view.add_item(btn_manage_chars)
 
-        row = 2 + len(lines[:3])
+        row = 3
         btn_clear = discord.ui.Button(
-            emoji="🧹", label="Clear", style=discord.ButtonStyle.secondary, custom_id="cart_clear", row=row
+            label="🧹 Clear Cart", style=discord.ButtonStyle.secondary, custom_id="cart_clear", row=row
         )
         btn_order = discord.ui.Button(
-            emoji="✅",
-            label="Order Items",
+            label="✅ Order Items",
             style=discord.ButtonStyle.success,
             custom_id="cart_order",
             row=row,
@@ -431,6 +338,12 @@ class ShopCog(commands.Cog):
             lines_now = cart_now.get("lines", [])
             if not lines_now:
                 return await i.followup.send("Cart is empty.", ephemeral=True)
+            active_now = await self.db.get_active_character(i.user.id)
+            if not active_now:
+                return await i.followup.send(
+                    "Please set up a character first (Manage Characters).",
+                    ephemeral=True,
+                )
             channel = self.bot.get_channel(ORDERS_CHANNEL_ID)
             if channel is None:
                 return await i.followup.send(
@@ -443,7 +356,6 @@ class ShopCog(commands.Cog):
             )
             total = sum(int(ln["qty"]) * int(ln["price_cp"]) for ln in lines_now)
             desc += f"\n\n**Total:** {self.sheet.format_cp(total)}"
-            active_now = await self.db.get_active_character(i.user.id)
             if active_now:
                 desc += f"\n**Character:** {active_now}"
             order_embed = discord.Embed(
@@ -497,8 +409,8 @@ class ShopCog(commands.Cog):
             line_select.callback = on_pick
             view.add_item(line_select)
 
-            btn_edit = discord.ui.Button(label="Edit Qty", style=discord.ButtonStyle.primary, row=1)
-            btn_remove = discord.ui.Button(label="Remove Line", style=discord.ButtonStyle.danger, row=1)
+            btn_edit = discord.ui.Button(label="✏️ Edit Qty", style=discord.ButtonStyle.primary, row=1)
+            btn_remove = discord.ui.Button(label="🗑 Remove Line", style=discord.ButtonStyle.danger, row=1)
 
             async def on_edit(i: discord.Interaction):
                 if not line_select.values:
@@ -718,6 +630,20 @@ class ShopCog(commands.Cog):
         await interaction.followup.send(
             f"✅ Synced {n} item(s) from Sheets into the bot.", ephemeral=True
         )
+
+    @app_commands.command(
+        name="shop_factoryreset",
+        description="[DEBUG] Wipe local database (items, carts, orders, characters).",
+    )
+    @is_shopkeeper()
+    async def shop_factoryreset(self, interaction: discord.Interaction):
+        if not self.debug_mode:
+            return await interaction.response.send_message(
+                "Factory reset is disabled. Set DEBUG_MODE=true to enable.", ephemeral=True
+            )
+        await interaction.response.defer(ephemeral=True)
+        await self.db.factory_reset()
+        await interaction.followup.send("✅ Local database reset.", ephemeral=True)
 
 
 # ---------- extension entry point ----------
