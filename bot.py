@@ -26,16 +26,20 @@ async def setup_hook():
     await setup_extensions()
     if GUILD_ID:
         guild = discord.Object(id=GUILD_ID)
-        # First, clear any lingering global commands and sync removal to avoid duplicates
-        bot.tree.clear_commands(guild=None)
-        await bot.tree.sync()
-        # Then copy global (extension-defined) commands into the guild and sync for instant availability
+        # 1) Copy extension-defined global commands into the guild for instant availability
         try:
             bot.tree.copy_global_to(guild=guild)
         except Exception:
             pass
+        # 2) Sync the guild so commands appear immediately
         await bot.tree.sync(guild=guild)
-        print(f'Slash commands synced to guild {GUILD_ID}')
+        # 3) Remove globals (to prevent duplicate entries) and sync globally to propagate deletion
+        try:
+            bot.tree.clear_commands(guild=None)
+            await bot.tree.sync()
+        except Exception:
+            pass
+        print(f'Slash commands synced to guild {GUILD_ID} (globals cleared).')
     else:
         await bot.tree.sync()
         print('Slash commands synced globally (may take up to an hour to appear).')
