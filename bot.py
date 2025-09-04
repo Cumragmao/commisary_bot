@@ -26,6 +26,11 @@ async def setup_hook():
     await setup_extensions()
     if GUILD_ID:
         guild = discord.Object(id=GUILD_ID)
+        # Ensure new/updated global commands are copied to the guild for instant availability
+        try:
+            bot.tree.copy_global_to(guild=guild)
+        except Exception:
+            pass
         await bot.tree.sync(guild=guild)
         print(f'Slash commands synced to guild {GUILD_ID}')
     else:
@@ -39,4 +44,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-
