@@ -77,6 +77,16 @@ class TicketActions(discord.ui.View):
                     temb = tmsg.embeds[0] if tmsg.embeds else discord.Embed(title="Order Receipt")
                     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                     temb.add_field(name="Status", value=f"âœ… Fulfilled by {i.user} at {ts}", inline=False)
+                    # Ensure only one Status field on receipt embed
+                    try:
+                        status_text = f"\u2705 Fulfilled by {i.user} at {ts}"
+                        others = [(f.name, f.value, f.inline) for f in temb.fields if f.name != "Status"]
+                        temb.clear_fields()
+                        for n, v, inline in others:
+                            temb.add_field(name=n, value=v, inline=inline)
+                        temb.add_field(name="Status", value=status_text, inline=False)
+                    except Exception:
+                        pass
                     await tmsg.edit(embed=temb, view=None)
         except Exception:
             pass
@@ -125,6 +135,16 @@ class TicketActions(discord.ui.View):
                     temb = tmsg.embeds[0] if tmsg.embeds else discord.Embed(title="Order Receipt")
                     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                     temb.add_field(name="Status", value=f"ðŸ›‘ Cancelled by {i.user} at {ts}", inline=False)
+                    # Ensure only one Status field on receipt embed
+                    try:
+                        status_text = f"\U0001F6D1 Cancelled by {i.user} at {ts}"
+                        others = [(f.name, f.value, f.inline) for f in temb.fields if f.name != "Status"]
+                        temb.clear_fields()
+                        for n, v, inline in others:
+                            temb.add_field(name=n, value=v, inline=inline)
+                        temb.add_field(name="Status", value=status_text, inline=False)
+                    except Exception:
+                        pass
                     await tmsg.edit(embed=temb, view=None)
         except Exception:
             pass
