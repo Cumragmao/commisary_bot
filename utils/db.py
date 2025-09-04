@@ -75,6 +75,12 @@ CREATE TABLE IF NOT EXISTS user_settings (
   user_id INTEGER PRIMARY KEY,
   active_character TEXT NOT NULL DEFAULT ''
 );
+
+-- Global bot settings (key/value)
+CREATE TABLE IF NOT EXISTS bot_settings (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 """
 
 class DB:
@@ -100,6 +106,11 @@ class DB:
                 pass
             try:
                 self._conn.execute("ALTER TABLE user_settings ADD COLUMN receipt_thread_id INTEGER NOT NULL DEFAULT 0")
+            except Exception:
+                pass
+            # ensure bot_settings table exists (idempotent)
+            try:
+                self._conn.execute("CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             except Exception:
                 pass
             self._conn.commit()
@@ -298,6 +309,7 @@ class DB:
                 DELETE FROM characters;
                 DELETE FROM user_settings;
                 DELETE FROM items;
+                DELETE FROM bot_settings;
                 VACUUM;
                 """
             )
@@ -317,19 +329,7 @@ class DB:
             conn.commit()
         await self._run(_clear)
 
-    async def cart_total_cp(self, user_id: int) -> int:
-        def _sum():
-            conn = self._connect()
-            cur = conn.execute(
-                """
-                SELECT COALESCE(SUM(qty*price_cp),0) AS total
-                FROM cart_lines
-                WHERE cart_id = (SELECT cart_id FROM carts WHERE user_id=?)
-                """,
-                (user_id,),
-            )
-            return int(cur.fetchone()["total"])
-        return await self._run(_sum)
+    # removed unused cart_total_cp
 
     async def create_order_from_cart(self, user_id: int, message_id: int) -> Optional[int]:
         def _create():
@@ -536,12 +536,7 @@ class DB:
             return [dict(r) for r in cur.fetchall()]
         return await self._run(_fetch)
 
-    async def order_total_cp(self, order_id: int) -> int:
-        def _sum():
-            conn = self._connect()
-            cur = conn.execute("SELECT COALESCE(SUM(qty*price_cp),0) AS total FROM order_lines WHERE order_id=?", (order_id,))
-            return int(cur.fetchone()["total"])
-        return await self._run(_sum)
+    # removed unused order_total_cp
 
     async def close_order(self, order_id: int, status: str) -> None:
         def _update():
@@ -549,3 +544,48 @@ class DB:
             conn.execute("UPDATE orders SET status=? WHERE order_id=?", (status, order_id))
             conn.commit()
         await self._run(_update)
+
+    # ---------- simple settings (key/value) ----------
+    async def set_setting(self, key: str, value: str) -> None:
+        def _set():
+            conn = self._connect()
+            conn.execute(
+                "INSERT INTO bot_settings(key,value) VALUES(?,?)\n                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)),
+            )
+            conn.commit()
+        await self._run(_set)
+
+    async def get_setting(self, key: str) -> str:
+        def _get():
+            conn = self._connect()
+            cur = conn.execute("SELECT value FROM bot_settings WHERE key=?", (key,))
+            row = cur.fetchone()
+            return str(row[0]) if row else ""
+        return await self._run(_get)
+
+    async def get_setting_int(self, key: str) -> int:
+        val = await self.get_setting(key)
+        try:
+            return int(val)
+        except Exception:
+            return 0
+
+    # Convenience wrappers for well-known settings
+    async def set_orders_channel_id(self, channel_id: int) -> None:
+        await self.set_setting("orders_channel_id", str(int(channel_id)))
+
+    async def get_orders_channel_id(self) -> int:
+        return await self.get_setting_int("orders_channel_id")
+
+    async def set_shop_channel_id(self, channel_id: int) -> None:
+        await self.set_setting("shop_channel_id", str(int(channel_id)))
+
+    async def get_shop_channel_id(self) -> int:
+        return await self.get_setting_int("shop_channel_id")
+
+    async def set_shop_message_id(self, message_id: int) -> None:
+        await self.set_setting("shop_message_id", str(int(message_id)))
+
+    async def get_shop_message_id(self) -> int:
+        return await self.get_setting_int("shop_message_id")

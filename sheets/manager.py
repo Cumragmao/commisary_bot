@@ -27,14 +27,11 @@ class SheetManager:
         # Tab names (can be overridden with env)
         storefront_name = os.getenv("STOREFRONT_SHEET", "Storefront")
         inventory_name = os.getenv("INVENTORY_SHEET", "Inventory")
-        ra_name = os.getenv("REQUESTS_ACTIVE_SHEET", "Requests_Active")
         rl_name = os.getenv("REQUESTS_LOG_SHEET", "Requests_Log")
 
         # Worksheets
         self.storefront_ws = self.sh.worksheet(storefront_name)
         self.inventory_ws = self.sh.worksheet(inventory_name)
-        # Keep these around even if not used in the new flow
-        self.req_active_ws = self.sh.worksheet(ra_name)
         self.req_log_ws = self.sh.worksheet(rl_name)
         self.config_ws = self.sh.worksheet("Config")
 
@@ -228,6 +225,12 @@ class SheetManager:
         under a single async lock.
         Each line dict is expected to contain: item_id, name, qty, price_cp.
         """
+        # Do not log cancelled tickets at all per requirements
+        try:
+            if str(status).strip().lower() == "cancelled":
+                return
+        except Exception:
+            pass
         async with self.lock:
             for ln in lines:
                 name = str(ln.get("name") or "")

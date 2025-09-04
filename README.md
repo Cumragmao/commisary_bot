@@ -8,11 +8,13 @@ Discord bot for an in-server shop with carts and orders, backed by SQLite and sy
 - Share your Google Sheet with that service account email.
 - Install deps: `pip install -r requirements.txt`
 - Run the bot: `python bot.py`
+- As a Shopkeeper, run `/shopkeeper_setup_shop` to pick the permanent shop channel (pins the static shop window).
+- As a Shopkeeper, run `/shopkeeper_set_orders_channel` to pick the channel where order tickets post.
 
 ## Environment Variables (`.env`)
 - `DISCORD_TOKEN`: Bot token from Discord Developer Portal.
 - `GUILD_ID`: Optional. If set, syncs slash commands to this guild instantly.
-- `ORDERS_CHANNEL_ID`: Channel ID where order tickets are posted.
+- `ORDERS_CHANNEL_ID`: Optional fallback orders channel (use `/shopkeeper_set_orders_channel` instead).
 - `SHOPKEEPER_ROLE_ID`: Role ID allowed to fulfill/cancel orders and sync prices.
 - `GOOGLE_SHEET_NAME`: Sheet to open (default `Stonewall_Commisary`).
 - `GOOGLE_CREDENTIALS_FILE`: Path to service account JSON (default `credentials.json`).
@@ -27,14 +29,16 @@ Discord bot for an in-server shop with carts and orders, backed by SQLite and sy
 4. Tabs expected:
    - `Storefront` (read prices/weeklies/categories)
    - `Inventory` (optional stock updates on fulfill)
-   - `Requests_Active` (legacy)
-   - `Requests_Log` (append fulfilled/cancelled lines)
+   - `Requests_Log` (append fulfilled lines)
    - `Config` (Key/Value, e.g., `CopperPerGold`)
 
 ## Commands
-- `/shop`: Opens a personal, ephemeral shop panel with selectable items, inline cart, and order button.
+- Static shop window: a pinned message in your chosen shop channel. Click "Open Shop" to get your personal, ephemeral shop panel.
+- `/shop`: Opens your personal, ephemeral shop panel (legacy; still available).
+- `/shopkeeper_setup_shop`: Selects the permanent shop channel and pins the static shop window there.
+- `/shopkeeper_set_orders_channel`: Selects the channel where order tickets are posted.
 - `/shopkeeper_sync_prices`: Pulls storefront data from Sheets into SQLite (names/prices/weeklies; no stock).
- - `/shop_factoryreset` (debug + shopkeeper only): Wipes local SQLite tables (items, carts, orders, characters).
+- `/shop_factoryreset` (debug + shopkeeper only): Wipes local SQLite tables (items, carts, orders, characters).
 
 Planned admin helpers (pending):
 - `/shopkeeper set_price`, optional `/shopkeeper push_prices`.
@@ -47,6 +51,8 @@ Planned admin helpers (pending):
 - **Weekly caps**: enforced using the local DB; pending = cart + open orders.
 - **Orders**: one Discord message per order with Fulfill/Cancel buttons; actions log to Sheets and optionally decrement stock.
  - **Character required**: adding to cart and ordering require an active character. Use Manage Characters to add/select.
+- **Static Shop Window**: A pinned message in the configured shop channel with a persistent "Open Shop" button. Each user gets an isolated ephemeral UI; multiple users can interact simultaneously. The message persists across restarts (persistent views) and is recreated/pinned automatically if missing.
+- **Receipt Threads**: Receipt threads are created in the chosen shop channel so users can find their order receipts in one place.
 
 ## Security
 - Secrets are ignored by Git: `credentials.json` and `.env`.
