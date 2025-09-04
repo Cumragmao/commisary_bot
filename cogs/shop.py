@@ -332,9 +332,60 @@ class ShopCog(commands.Cog):
             btn_plus.callback = make_cb("inc", ln["id"])
             btn_minus.callback = make_cb("dec", ln["id"])
             btn_del.callback = make_cb("del", ln["id"])
-            view.add_item(btn_plus)
-            view.add_item(btn_minus)
-            view.add_item(btn_del)
+            # Replace +/-/delete controls with a single Edit Qty modal button
+            btn_edit = discord.ui.Button(label="Edit Qty", style=discord.ButtonStyle.primary, custom_id=f"cart_edit:{ln['id']}", row=row)
+
+            def make_edit_cb(line_id: int):
+                async def cb(i: discord.Interaction):
+                    class EditQtyModal(discord.ui.Modal, title="Edit Quantity"):
+                        def __init__(self, cog: "ShopCog", line_id: int, current_qty: int, item_id: str, name: str):
+                            super().__init__(timeout=300)
+                            self.cog = cog
+                            self.line_id = line_id
+                            self.item_id = item_id
+                            self.name = name
+                            self.qty = discord.ui.TextInput(
+                                label=f"New quantity for {name}", placeholder=str(current_qty), required=True, min_length=1, max_length=4
+                            )
+                            self.add_item(self.qty)
+
+                        async def on_submit(self, mi: discord.Interaction):
+                            await mi.response.defer(ephemeral=True)
+                            try:
+                                new_qty = int(float(self.qty.value))
+                            except Exception:
+                                return await mi.followup.send("Quantity must be a number.", ephemeral=True)
+                            if new_qty < 0:
+                                return await mi.followup.send("Quantity cannot be negative.", ephemeral=True)
+                            # Enforce weekly max with current line delta considered
+                            item = await self.cog.db.get_item_by_id(self.item_id)
+                            max_qty = int(item.get("weekly_max") or 0) if item else 0
+                            if max_qty > 0 and new_qty > 0:
+                                pending = await self.cog.db.user_item_pending_qty(mi.user.id, self.item_id)
+                                cart_now = await self.cog.db.get_cart(mi.user.id)
+                                existing = next((x for x in cart_now.get("lines", []) if x["id"] == self.line_id), None)
+                                current_qty = int(existing["qty"]) if existing else 0
+                                projected = pending - current_qty + new_qty
+                                if projected > max_qty:
+                                    return await mi.followup.send(
+                                        f"Weekly limit for {self.name} is {max_qty}. You have {pending} pending.",
+                                        ephemeral=True,
+                                    )
+                            await self.cog.db.update_cart_qty(mi.user.id, self.line_id, int(new_qty))
+                            embed2, view2 = await self.cog._render_panel(mi.user)
+                            await self.cog._edit_panel(mi, embed2, view2)
+
+                    cart_now = await self.db.get_cart(i.user.id)
+                    line = next((x for x in cart_now["lines"] if x["id"] == line_id), None)
+                    if not line:
+                        return await i.response.send_message("Line not found.", ephemeral=True)
+                    modal = EditQtyModal(self, line_id, int(line["qty"]), line["item_id"], line["name"])
+                    await i.response.send_modal(modal)
+
+                return cb
+
+            btn_edit.callback = make_edit_cb(ln["id"])
+            view.add_item(btn_edit)
 
         row = len(lines[:4]) + 1
         btn_clear = discord.ui.Button(
