@@ -491,10 +491,13 @@ class ShopCog(commands.Cog):
             embed.add_field(name="Characters", value="(none)", inline=False)
 
         view = discord.ui.View(timeout=300)
-        options = [discord.SelectOption(label=c, value=c) for c in chars[:25]] or [
-            discord.SelectOption(label="(no characters)", value="", description="Add one below")
-        ]
-        char_select = discord.ui.Select(placeholder="Choose a character", options=options, row=0)
+        if chars:
+            options = [discord.SelectOption(label=c[:100], value=c[:100]) for c in chars[:25]]
+            char_select = discord.ui.Select(placeholder="Choose a character", options=options, row=0)
+        else:
+            # Provide a disabled select to show intent without violating Discord's value-length rule
+            options = [discord.SelectOption(label="(no characters)", value="none", description="Add one below")]
+            char_select = discord.ui.Select(placeholder="Choose a character", options=options, row=0, disabled=True)
 
         async def on_pick(i: discord.Interaction):
             await i.response.defer(ephemeral=True)
@@ -508,8 +511,8 @@ class ShopCog(commands.Cog):
         char_select.callback = on_pick
         view.add_item(char_select)
 
-        btn_rename = discord.ui.Button(label="Rename", style=discord.ButtonStyle.primary, row=1)
-        btn_delete = discord.ui.Button(label="Delete", style=discord.ButtonStyle.danger, row=1)
+        btn_rename = discord.ui.Button(label="Rename", style=discord.ButtonStyle.primary, row=1, disabled=not bool(chars))
+        btn_delete = discord.ui.Button(label="Delete", style=discord.ButtonStyle.danger, row=1, disabled=not bool(chars))
         btn_add = discord.ui.Button(label="Add New", style=discord.ButtonStyle.success, row=2)
         btn_back = discord.ui.Button(label="Back to Shop", style=discord.ButtonStyle.secondary, row=4)
 
