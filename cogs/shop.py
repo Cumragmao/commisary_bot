@@ -101,6 +101,57 @@ class TicketActions(discord.ui.View):
         await i.followup.send("🛑 Cancelled. Logged to Sheets.", ephemeral=True)
 
 
+class UserOrderActions(discord.ui.View):
+    def __init__(self, cog: "ShopCog", order_id: int, owner_id: int):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.order_id = order_id
+        self.owner_id = owner_id
+
+    @discord.ui.button(style=discord.ButtonStyle.danger, label="Cancel Order", custom_id="user_cancel")
+    async def user_cancel(self, i: discord.Interaction, button: discord.ui.Button):
+        await i.response.defer(ephemeral=True)
+        if int(i.user.id) != int(self.owner_id):
+            return await i.followup.send("Only the order owner can cancel here.", ephemeral=True)
+        order = await self.cog.db.get_order_by_id(self.order_id)
+        if not order or str(order.get("status")) != "open":
+            return await i.followup.send("This order is no longer open.", ephemeral=True)
+        lines = await self.cog.db.get_lines(self.order_id)
+        try:
+            await self.cog.sheet.log_lines_to_requests(
+                lines=lines,
+                discord_id=int(self.owner_id),
+                discord_name=str(i.user),
+                ticket_id=int(order.get("message_id") or 0),
+                status="Cancelled",
+                assigned_to=str(i.user),
+                decrement_stock=False,
+            )
+        except Exception:
+            pass
+        await self.cog.db.close_order(self.order_id, "cancelled")
+        # Update orders channel ticket
+        try:
+            ch = i.guild.get_channel(ORDERS_CHANNEL_ID) if i.guild else None
+            if ch and int(order.get("message_id") or 0):
+                msg = await ch.fetch_message(int(order["message_id"]))
+                emb = msg.embeds[0] if msg.embeds else discord.Embed(title="Order")
+                ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                emb.add_field(name="Status", value=f"Cancelled by {i.user} at {ts}", inline=False)
+                await msg.edit(embed=emb, view=None)
+        except Exception:
+            pass
+        # Update this thread receipt
+        try:
+            temb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order Receipt")
+            ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            temb.add_field(name="Status", value=f"🛑 Cancelled by {i.user} at {ts}", inline=False)
+            await i.message.edit(embed=temb, view=None)
+        except Exception:
+            pass
+        await i.followup.send("🛑 Order cancelled.", ephemeral=True)
+
+
 class ShopCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -164,6 +215,33 @@ class ShopCog(commands.Cog):
                 pass
         msg = await interaction.followup.send(embed=embed, view=view, ephemeral=True)
         self.panels[interaction.user.id] = msg.id
+
+    async def _post_receipt(self, interaction: discord.Interaction, order_id: int, embed_desc: str):
+        try:
+            receipt_thread_id = await self.db.get_receipt_thread_id(interaction.user.id)
+            receipt_thread = None
+            if receipt_thread_id and interaction.guild:
+                maybe = interaction.guild.get_channel(receipt_thread_id)
+                if isinstance(maybe, discord.Thread):
+                    receipt_thread = maybe
+            # Create a private thread in the same channel where /shop ran
+            if receipt_thread is None and isinstance(interaction.channel, discord.TextChannel):
+                thread_name = f"receipts-{interaction.user.name}-{interaction.user.id}"
+                receipt_thread = await interaction.channel.create_thread(
+                    name=thread_name, type=discord.ChannelType.private_thread, invitable=False
+                )
+                try:
+                    await receipt_thread.add_user(interaction.user)
+                except Exception:
+                    pass
+                await self.db.set_receipt_thread_id(interaction.user.id, int(receipt_thread.id))
+            if receipt_thread and order_id:
+                rec_embed = discord.Embed(title=f"Order — {interaction.user}", description=embed_desc, color=discord.Color.orange())
+                rec_embed.add_field(name="Status", value="Open", inline=False)
+                rec_msg = await receipt_thread.send(embed=rec_embed, view=UserOrderActions(self, int(order_id), int(interaction.user.id)))
+                await self.db.set_order_thread(int(order_id), int(receipt_thread.id), int(rec_msg.id))
+        except Exception:
+            pass
 
     async def _render_panel(self, user: discord.abc.User) -> tuple[discord.Embed, discord.ui.View]:
         items = await self.db.get_storefront()
@@ -299,7 +377,7 @@ class ShopCog(commands.Cog):
 
         # Row 2: navigation buttons to subviews
         btn_manage_cart = discord.ui.Button(label="🛒 Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=2)
-        btn_manage_chars = discord.ui.Button(label="👤 Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=2)
+        btn_manage_chars = discord.ui.Button(label="👤 Add / Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=2)
 
         async def on_manage_cart(i: discord.Interaction):
             await i.response.defer(ephemeral=True)

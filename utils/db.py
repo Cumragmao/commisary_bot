@@ -89,6 +89,19 @@ class DB:
             self._conn = sqlite3.connect(self.path, check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
             self._conn.executescript(SCHEMA)
+            # simple migrations for new columns
+            try:
+                self._conn.execute("ALTER TABLE orders ADD COLUMN thread_channel_id INTEGER NOT NULL DEFAULT 0")
+            except Exception:
+                pass
+            try:
+                self._conn.execute("ALTER TABLE orders ADD COLUMN thread_message_id INTEGER NOT NULL DEFAULT 0")
+            except Exception:
+                pass
+            try:
+                self._conn.execute("ALTER TABLE user_settings ADD COLUMN receipt_thread_id INTEGER NOT NULL DEFAULT 0")
+            except Exception:
+                pass
             self._conn.commit()
         return self._conn
 
@@ -365,6 +378,47 @@ class DB:
             return order_id
         return await self._run(_create)
 
+    async def set_order_thread(self, order_id: int, thread_channel_id: int, thread_message_id: int) -> None:
+        def _set():
+            conn = self._connect()
+            conn.execute(
+                "UPDATE orders SET thread_channel_id=?, thread_message_id=? WHERE order_id=?",
+                (int(thread_channel_id), int(thread_message_id), int(order_id)),
+            )
+            conn.commit()
+        await self._run(_set)
+
+    async def get_order_thread(self, order_id: int) -> Dict[str, int]:
+        def _get():
+            conn = self._connect()
+            cur = conn.execute(
+                "SELECT thread_channel_id, thread_message_id FROM orders WHERE order_id=?",
+                (order_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return {"thread_channel_id": 0, "thread_message_id": 0}
+            return {"thread_channel_id": int(row[0] or 0), "thread_message_id": int(row[1] or 0)}
+        return await self._run(_get)
+
+    async def get_receipt_thread_id(self, user_id: int) -> int:
+        def _get():
+            conn = self._connect()
+            cur = conn.execute("SELECT receipt_thread_id FROM user_settings WHERE user_id=?", (user_id,))
+            row = cur.fetchone()
+            return int(row[0]) if row and row[0] else 0
+        return await self._run(_get)
+
+    async def set_receipt_thread_id(self, user_id: int, thread_id: int) -> None:
+        def _set():
+            conn = self._connect()
+            conn.execute(
+                "INSERT INTO user_settings(user_id, active_character, receipt_thread_id) VALUES(?, COALESCE((SELECT active_character FROM user_settings WHERE user_id=?), ''), ?)\n                 ON CONFLICT(user_id) DO UPDATE SET receipt_thread_id=excluded.receipt_thread_id",
+                (user_id, user_id, int(thread_id)),
+            )
+            conn.commit()
+        await self._run(_set)
+
     # ---------- characters ----------
     async def add_character(self, user_id: int, name: str) -> None:
         def _add():
@@ -463,6 +517,14 @@ class DB:
         def _fetch():
             conn = self._connect()
             cur = conn.execute("SELECT * FROM orders WHERE message_id=?", (message_id,))
+            r = cur.fetchone()
+            return dict(r) if r else None
+        return await self._run(_fetch)
+
+    async def get_order_by_id(self, order_id: int) -> Optional[Dict[str, Any]]:
+        def _fetch():
+            conn = self._connect()
+            cur = conn.execute("SELECT * FROM orders WHERE order_id=?", (order_id,))
             r = cur.fetchone()
             return dict(r) if r else None
         return await self._run(_fetch)
