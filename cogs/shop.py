@@ -199,7 +199,7 @@ class ShopCog(commands.Cog):
                 for name in chars[:25]
             ]
             ph = active_char or "Choose Character"
-            char_select = discord.ui.Select(placeholder=ph, options=char_options)
+            char_select = discord.ui.Select(placeholder=ph, options=char_options, row=0)
 
             async def on_pick_char(i: discord.Interaction):
                 await i.response.defer(ephemeral=True)
@@ -221,7 +221,7 @@ class ShopCog(commands.Cog):
                         f"{self.sheet.format_cp(int(it['price_cp']))} — Weekly max {int(it.get('weekly_max',0))}"[:100],
                     )
                 )
-            select = discord.ui.Select(placeholder="Choose an item", options=options)
+            select = discord.ui.Select(placeholder="Choose an item", options=options, row=1)
 
             async def on_pick(i: discord.Interaction):
                 item_id = select.values[0]
@@ -286,8 +286,8 @@ class ShopCog(commands.Cog):
             select.callback = on_pick
             view.add_item(select)
 
-        for idx, ln in enumerate(lines[:4]):
-            row = idx + 1
+        for idx, ln in enumerate(lines[:3]):
+            row = idx + 2
             btn_plus = discord.ui.Button(
                 label="+", style=discord.ButtonStyle.primary, custom_id=f"cart_inc:{ln['id']}", row=row
             )
@@ -387,7 +387,7 @@ class ShopCog(commands.Cog):
             btn_edit.callback = make_edit_cb(ln["id"])
             view.add_item(btn_edit)
 
-        row = len(lines[:4]) + 1
+        row = 2 + len(lines[:3])
         btn_clear = discord.ui.Button(
             emoji="🧹", label="Clear", style=discord.ButtonStyle.secondary, custom_id="cart_clear", row=row
         )
