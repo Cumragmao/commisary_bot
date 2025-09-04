@@ -157,7 +157,7 @@ class ShopCog(commands.Cog):
         if msg_id:
             try:
                 await interaction.followup.edit_message(
-                    message_id=msg_id, embed=embed, view=view
+                    message_id=msg_id, content=None, embed=embed, view=view
                 )
                 return
             except discord.NotFound:
@@ -402,9 +402,8 @@ class ShopCog(commands.Cog):
             line_select = discord.ui.Select(placeholder="Choose a line", options=options, row=0)
 
             async def on_pick(i: discord.Interaction):
+                # Acknowledge without sending extra messages; buttons read the current selection
                 await i.response.defer(ephemeral=True)
-                # no-op; buttons read the current selection
-                await i.followup.send("Line selected.", ephemeral=True)
 
             line_select.callback = on_pick
             view.add_item(line_select)
@@ -502,7 +501,9 @@ class ShopCog(commands.Cog):
             val = char_select.values[0]
             if val:
                 await self.db.set_active_character(i.user.id, val)
-                await i.followup.send(f"Selected {val}.", ephemeral=True)
+                # Re-render the manage characters view to reflect the new Active
+                embed2, view2 = await self._render_manage_chars(i.user)
+                await self._edit_panel(i, embed2, view2)
 
         char_select.callback = on_pick
         view.add_item(char_select)
