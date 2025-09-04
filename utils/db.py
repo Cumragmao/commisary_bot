@@ -398,6 +398,47 @@ class DB:
             conn.commit()
         await self._run(_set)
 
+    async def delete_character(self, user_id: int, name: str) -> None:
+        def _del():
+            conn = self._connect()
+            conn.execute("DELETE FROM characters WHERE user_id=? AND name=?", (user_id, name.strip()))
+            # If the active character was this one, clear it
+            cur = conn.execute("SELECT active_character FROM user_settings WHERE user_id=?", (user_id,))
+            row = cur.fetchone()
+            if row and str(row[0]) == name.strip():
+                conn.execute("UPDATE user_settings SET active_character='' WHERE user_id=?", (user_id,))
+            conn.commit()
+        await self._run(_del)
+
+    async def rename_character(self, user_id: int, old_name: str, new_name: str) -> None:
+        def _rename():
+            conn = self._connect()
+            old = old_name.strip()
+            new = new_name.strip()
+            if not new:
+                return
+            # If the target name exists already, just switch active and delete the old
+            cur = conn.execute("SELECT 1 FROM characters WHERE user_id=? AND name=?", (user_id, new))
+            if cur.fetchone():
+                conn.execute("DELETE FROM characters WHERE user_id=? AND name=?", (user_id, old))
+            else:
+                try:
+                    conn.execute("UPDATE characters SET name=? WHERE user_id=? AND name=?", (new, user_id, old))
+                except Exception:
+                    # Fallback: insert new + delete old if UNIQUE conflict occurs
+                    conn.execute("INSERT OR IGNORE INTO characters(user_id,name) VALUES(?,?)", (user_id, new))
+                    conn.execute("DELETE FROM characters WHERE user_id=? AND name=?", (user_id, old))
+            # Update active if it matched the old name
+            cur2 = conn.execute("SELECT active_character FROM user_settings WHERE user_id=?", (user_id,))
+            row = cur2.fetchone()
+            if row and str(row[0]) == old:
+                conn.execute(
+                    "INSERT INTO user_settings(user_id, active_character) VALUES(?, ?)\n                     ON CONFLICT(user_id) DO UPDATE SET active_character=excluded.active_character",
+                    (user_id, new),
+                )
+            conn.commit()
+        await self._run(_rename)
+
     # ---------- orders ----------
     async def get_order_by_message(self, message_id: int) -> Optional[Dict[str, Any]]:
         def _fetch():

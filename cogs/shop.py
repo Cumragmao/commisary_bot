@@ -286,7 +286,7 @@ class ShopCog(commands.Cog):
             select.callback = on_pick
             view.add_item(select)
 
-        for idx, ln in enumerate(lines[:3]):
+        for idx, ln in enumerate([]):
             row = idx + 2
             btn_plus = discord.ui.Button(
                 label="+", style=discord.ButtonStyle.primary, custom_id=f"cart_inc:{ln['id']}", row=row
@@ -387,6 +387,25 @@ class ShopCog(commands.Cog):
             btn_edit.callback = make_edit_cb(ln["id"])
             view.add_item(btn_edit)
 
+        # Row 2: navigation buttons to subviews
+        btn_manage_cart = discord.ui.Button(label="Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=2)
+        btn_manage_chars = discord.ui.Button(label="Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=2)
+
+        async def on_manage_cart(i: discord.Interaction):
+            await i.response.defer(ephemeral=True)
+            embed2, view2 = await self._render_manage_cart(i.user)
+            await self._edit_panel(i, embed2, view2)
+
+        async def on_manage_chars(i: discord.Interaction):
+            await i.response.defer(ephemeral=True)
+            embed2, view2 = await self._render_manage_chars(i.user)
+            await self._edit_panel(i, embed2, view2)
+
+        btn_manage_cart.callback = on_manage_cart
+        btn_manage_chars.callback = on_manage_chars
+        view.add_item(btn_manage_cart)
+        view.add_item(btn_manage_chars)
+
         row = 2 + len(lines[:3])
         btn_clear = discord.ui.Button(
             emoji="🧹", label="Clear", style=discord.ButtonStyle.secondary, custom_id="cart_clear", row=row
@@ -440,7 +459,197 @@ class ShopCog(commands.Cog):
         btn_clear.callback = on_clear
         btn_order.callback = on_order
         
-        async def on_add_char(i: discord.Interaction):
+        view.add_item(btn_clear)
+        view.add_item(btn_order)
+
+        return embed, view
+
+    async def _render_manage_cart(self, user: discord.abc.User) -> tuple[discord.Embed, discord.ui.View]:
+        cart_info = await self.db.get_cart(user.id)
+        lines = cart_info.get("lines", [])
+        embed = discord.Embed(
+            title="Manage Cart",
+            description="Select a line to edit quantity or remove.",
+            color=discord.Color.blurple(),
+        )
+        if lines:
+            desc = "\n".join(
+                f"• [{ln['id']}] {ln['name']} x{ln['qty']} — {self.sheet.format_cp(int(ln['price_cp']))} each"
+                for ln in lines[:25]
+            )
+            embed.add_field(name="Lines", value=desc, inline=False)
+        else:
+            embed.add_field(name="Lines", value="(empty)", inline=False)
+
+        view = discord.ui.View(timeout=300)
+        if lines:
+            options = [
+                discord.SelectOption(label=f"{ln['name']} x{ln['qty']}", value=str(ln['id']))
+                for ln in lines[:25]
+            ]
+            line_select = discord.ui.Select(placeholder="Choose a line", options=options, row=0)
+
+            async def on_pick(i: discord.Interaction):
+                await i.response.defer(ephemeral=True)
+                # no-op; buttons read the current selection
+                await i.followup.send("Line selected.", ephemeral=True)
+
+            line_select.callback = on_pick
+            view.add_item(line_select)
+
+            btn_edit = discord.ui.Button(label="Edit Qty", style=discord.ButtonStyle.primary, row=1)
+            btn_remove = discord.ui.Button(label="Remove Line", style=discord.ButtonStyle.danger, row=1)
+
+            async def on_edit(i: discord.Interaction):
+                if not line_select.values:
+                    return await i.response.send_message("Pick a line first.", ephemeral=True)
+                line_id = int(line_select.values[0])
+                cart_now = await self.db.get_cart(i.user.id)
+                line = next((x for x in cart_now["lines"] if int(x["id"]) == line_id), None)
+                if not line:
+                    return await i.response.send_message("Line not found.", ephemeral=True)
+
+                class EditQtyModal(discord.ui.Modal, title="Edit Quantity"):
+                    def __init__(self, cog: "ShopCog"):
+                        super().__init__(timeout=300)
+                        self.cog = cog
+                        self.qty = discord.ui.TextInput(label=f"New qty for {line['name']}", placeholder=str(line['qty']), max_length=4)
+                        self.add_item(self.qty)
+
+                    async def on_submit(self, mi: discord.Interaction):
+                        await mi.response.defer(ephemeral=True)
+                        try:
+                            new_qty = int(float(self.qty.value))
+                        except Exception:
+                            return await mi.followup.send("Quantity must be a number.", ephemeral=True)
+                        if new_qty < 0:
+                            return await mi.followup.send("Quantity cannot be negative.", ephemeral=True)
+                        # Weekly max enforcement
+                        item = await self.cog.db.get_item_by_id(line["item_id"])
+                        max_qty = int(item.get("weekly_max") or 0) if item else 0
+                        if max_qty > 0 and new_qty > 0:
+                            pending = await self.cog.db.user_item_pending_qty(mi.user.id, line["item_id"])
+                            current = int(line["qty"])
+                            projected = pending - current + new_qty
+                            if projected > max_qty:
+                                return await mi.followup.send(
+                                    f"Weekly limit for {line['name']} is {max_qty}. You have {pending} pending.",
+                                    ephemeral=True,
+                                )
+                        await self.cog.db.update_cart_qty(mi.user.id, line_id, new_qty)
+                        embed2, view2 = await self.cog._render_manage_cart(mi.user)
+                        await self.cog._edit_panel(mi, embed2, view2)
+
+                await i.response.send_modal(EditQtyModal(self))
+
+            async def on_remove(i: discord.Interaction):
+                if not line_select.values:
+                    return await i.response.send_message("Pick a line first.", ephemeral=True)
+                line_id = int(line_select.values[0])
+                await self.db.remove_cart_line(i.user.id, line_id)
+                embed2, view2 = await self._render_manage_cart(i.user)
+                await self._edit_panel(i, embed2, view2)
+
+            btn_edit.callback = on_edit
+            btn_remove.callback = on_remove
+            view.add_item(btn_edit)
+            view.add_item(btn_remove)
+
+        btn_back = discord.ui.Button(label="Back to Shop", style=discord.ButtonStyle.secondary, row=4)
+
+        async def on_back(i: discord.Interaction):
+            await i.response.defer(ephemeral=True)
+            embed2, view2 = await self._render_panel(i.user)
+            await self._edit_panel(i, embed2, view2)
+
+        btn_back.callback = on_back
+        view.add_item(btn_back)
+        return embed, view
+
+    async def _render_manage_chars(self, user: discord.abc.User) -> tuple[discord.Embed, discord.ui.View]:
+        chars = await self.db.list_characters(user.id)
+        active = await self.db.get_active_character(user.id)
+        embed = discord.Embed(
+            title="Manage Characters",
+            description=f"Active: {active or '(none)'}",
+            color=discord.Color.blurple(),
+        )
+        if chars:
+            embed.add_field(name="Characters", value="\n".join(f"• {c}" for c in chars[:25]), inline=False)
+        else:
+            embed.add_field(name="Characters", value="(none)", inline=False)
+
+        view = discord.ui.View(timeout=300)
+        options = [discord.SelectOption(label=c, value=c) for c in chars[:25]] or [
+            discord.SelectOption(label="(no characters)", value="", description="Add one below")
+        ]
+        char_select = discord.ui.Select(placeholder="Choose a character", options=options, row=0)
+
+        async def on_pick(i: discord.Interaction):
+            await i.response.defer(ephemeral=True)
+            val = char_select.values[0]
+            if val:
+                await self.db.set_active_character(i.user.id, val)
+                await i.followup.send(f"Selected {val}.", ephemeral=True)
+
+        char_select.callback = on_pick
+        view.add_item(char_select)
+
+        btn_rename = discord.ui.Button(label="Rename", style=discord.ButtonStyle.primary, row=1)
+        btn_delete = discord.ui.Button(label="Delete", style=discord.ButtonStyle.danger, row=1)
+        btn_add = discord.ui.Button(label="Add New", style=discord.ButtonStyle.success, row=2)
+        btn_back = discord.ui.Button(label="Back to Shop", style=discord.ButtonStyle.secondary, row=4)
+
+        async def on_rename(i: discord.Interaction):
+            if not char_select.values or not char_select.values[0]:
+                return await i.response.send_message("Pick a character first.", ephemeral=True)
+            old = char_select.values[0]
+
+            class RenameModal(discord.ui.Modal, title="Rename Character"):
+                def __init__(self, cog: "ShopCog"):
+                    super().__init__(timeout=300)
+                    self.cog = cog
+                    self.name = discord.ui.TextInput(label="New name", max_length=64)
+                    self.add_item(self.name)
+
+                async def on_submit(self, mi: discord.Interaction):
+                    await mi.response.defer(ephemeral=True)
+                    new = str(self.name.value).strip()
+                    if not new:
+                        return await mi.followup.send("Name cannot be empty.", ephemeral=True)
+                    await self.cog.db.rename_character(mi.user.id, old, new)
+                    await self.cog.db.set_active_character(mi.user.id, new)
+                    embed2, view2 = await self.cog._render_manage_chars(mi.user)
+                    await self.cog._edit_panel(mi, embed2, view2)
+
+            await i.response.send_modal(RenameModal(self))
+
+        async def on_delete(i: discord.Interaction):
+            if not char_select.values or not char_select.values[0]:
+                return await i.response.send_message("Pick a character first.", ephemeral=True)
+            target = char_select.values[0]
+
+            view_confirm = discord.ui.View(timeout=60)
+            b_yes = discord.ui.Button(label="Yes", style=discord.ButtonStyle.danger)
+            b_no = discord.ui.Button(label="No", style=discord.ButtonStyle.secondary)
+
+            async def yes_cb(ii: discord.Interaction):
+                await ii.response.defer(ephemeral=True)
+                await self.db.delete_character(ii.user.id, target)
+                embed2, view2 = await self._render_manage_chars(ii.user)
+                await self._edit_panel(ii, embed2, view2)
+
+            async def no_cb(ii: discord.Interaction):
+                await ii.response.defer(ephemeral=True)
+                await ii.followup.send("Cancelled.", ephemeral=True)
+
+            b_yes.callback = yes_cb
+            b_no.callback = no_cb
+            view_confirm.add_item(b_yes)
+            view_confirm.add_item(b_no)
+            await i.response.send_message(f"Delete {target}?", view=view_confirm, ephemeral=True)
+
+        async def on_add(i: discord.Interaction):
             class AddCharModal(discord.ui.Modal, title="Add Character"):
                 def __init__(self, cog: "ShopCog"):
                     super().__init__(timeout=300)
@@ -455,19 +664,24 @@ class ShopCog(commands.Cog):
                         return await mi.followup.send("Name cannot be empty.", ephemeral=True)
                     await self.cog.db.add_character(mi.user.id, name)
                     await self.cog.db.set_active_character(mi.user.id, name)
-                    embed2, view2 = await self.cog._render_panel(mi.user)
+                    embed2, view2 = await self.cog._render_manage_chars(mi.user)
                     await self.cog._edit_panel(mi, embed2, view2)
 
             await i.response.send_modal(AddCharModal(self))
 
-        btn_add_char = discord.ui.Button(
-            label="Add New Char", style=discord.ButtonStyle.primary, custom_id="add_char", row=row
-        )
-        btn_add_char.callback = on_add_char
-        view.add_item(btn_clear)
-        view.add_item(btn_order)
-        view.add_item(btn_add_char)
+        async def on_back(i: discord.Interaction):
+            await i.response.defer(ephemeral=True)
+            embed2, view2 = await self._render_panel(i.user)
+            await self._edit_panel(i, embed2, view2)
 
+        btn_rename.callback = on_rename
+        btn_delete.callback = on_delete
+        btn_add.callback = on_add
+        btn_back.callback = on_back
+        view.add_item(btn_rename)
+        view.add_item(btn_delete)
+        view.add_item(btn_add)
+        view.add_item(btn_back)
         return embed, view
 
     # ---------- commands ----------
