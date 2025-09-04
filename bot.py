@@ -3,6 +3,9 @@ import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
+# Force UTF-8 mode to avoid mojibake on Windows
+os.environ.setdefault("PYTHONUTF8", "1")
+
 load_dotenv()
 
 TOKEN = os.getenv('DISCORD_TOKEN')

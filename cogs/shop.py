@@ -62,9 +62,14 @@ class TicketActions(discord.ui.View):
             emb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order")
             ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             emb.add_field(name="Status", value=f"Fulfilled by {i.user} at {ts}", inline=False)
+            emb = self.cog._sanitize_embed(emb)
             await i.message.edit(embed=emb, view=None)
         except Exception:
             pass
+        return
+        # Clean message without mojibake + early return to skip old text
+        await i.followup.send("\u2705 Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
+        return
         # Update shopper receipt thread, if present
         try:
             thr = await self.cog.db.get_order_thread(order_id)
@@ -87,9 +92,13 @@ class TicketActions(discord.ui.View):
                         temb.add_field(name="Status", value=status_text, inline=False)
                     except Exception:
                         pass
+                    temb = self.cog._sanitize_embed(temb)
                     await tmsg.edit(embed=temb, view=None)
         except Exception:
             pass
+        # Clean message without mojibake + early return to skip old text
+        await i.followup.send("\U0001F6D1 Cancelled. Logged to Sheets.", ephemeral=True)
+        return
         await i.followup.send("âœ… Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
 
     @discord.ui.button(style=discord.ButtonStyle.danger, label="Cancel", custom_id="order_cancel")
@@ -120,9 +129,13 @@ class TicketActions(discord.ui.View):
             emb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order")
             ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             emb.add_field(name="Status", value=f"Cancelled by {i.user} at {ts}", inline=False)
+            emb = self.cog._sanitize_embed(emb)
             await i.message.edit(embed=emb, view=None)
         except Exception:
             pass
+        # Clean message without mojibake + early return to skip old text
+        await i.followup.send("\U0001F6D1 Order cancelled.", ephemeral=True)
+        return
         # Update shopper receipt thread, if present
         try:
             thr = await self.cog.db.get_order_thread(order_id)
@@ -196,6 +209,7 @@ class UserOrderActions(discord.ui.View):
             temb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order Receipt")
             ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             temb.add_field(name="Status", value=f"ðŸ›‘ Cancelled by {i.user} at {ts}", inline=False)
+            temb = self.cog._sanitize_embed(temb)
             await i.message.edit(embed=temb, view=None)
         except Exception:
             pass
@@ -210,6 +224,50 @@ class ShopCog(commands.Cog):
         self.db = DB(path=os.getenv("DB_PATH", "data/commisary.db"))
         self.panels: dict[int, int] = {}  # user_id -> ephemeral panel message_id
         self.debug_mode: bool = str(os.getenv("DEBUG_MODE", "false")).lower() in ("1", "true", "yes", "on")
+
+    # ---------- encoding helpers ----------
+    def _fix_mojibake(self, s: str | None) -> str | None:
+        if s is None:
+            return None
+        replacements = {
+            "â€¢": "\u2022",
+            "â€”": "\u2014",
+            "â€“": "\u2013",
+            "â€˜": "\u2018",
+            "â€™": "\u2019",
+            "â€œ": "\u201C",
+            "â€\u009d": "\u201D",
+            "â€\u0094": "\u2014",
+            "â€¦": "\u2026",
+        }
+        for bad, good in replacements.items():
+            s = s.replace(bad, good)
+        s = s.replace("?", "")
+        return s
+
+    def _sanitize_embed(self, embed: discord.Embed) -> discord.Embed:
+        embed.title = self._fix_mojibake(embed.title)
+        embed.description = self._fix_mojibake(embed.description)
+        try:
+            if embed.footer and getattr(embed.footer, 'text', None):
+                embed.set_footer(text=self._fix_mojibake(embed.footer.text))
+        except Exception:
+            pass
+        try:
+            if embed.author and getattr(embed.author, 'name', None):
+                embed.set_author(name=self._fix_mojibake(embed.author.name))
+        except Exception:
+            pass
+        if embed.fields:
+            fields = [(f.name, f.value, f.inline) for f in embed.fields]
+            embed.clear_fields()
+            for n, v, inline in fields:
+                embed.add_field(
+                    name=self._fix_mojibake(str(n) if n is not None else None) or "",
+                    value=self._fix_mojibake(str(v) if v is not None else None) or "",
+                    inline=inline,
+                )
+        return embed
 
     # ---------- first-run sync ----------
     async def initial_sync(self):
@@ -247,13 +305,17 @@ class ShopCog(commands.Cog):
         msg_id = self.panels.get(interaction.user.id)
         if msg_id:
             return msg_id
-        msg = await interaction.followup.send("Loading shopâ€¦", ephemeral=True)
+        msg = await interaction.followup.send("Loading shop...", ephemeral=True)
+        # Normalize loading text to ASCII to avoid encoding issues
+        await interaction.followup.edit_message(message_id=msg.id, content="Loading shop...", view=None)
         self.panels[interaction.user.id] = msg.id
         return msg.id
 
     async def _edit_panel(
         self, interaction: discord.Interaction, embed: discord.Embed, view: discord.ui.View
     ):
+        # Sanitize embed text to avoid mojibake before sending
+        embed = self._sanitize_embed(embed)
         msg_id = self.panels.get(interaction.user.id)
         if msg_id:
             try:
@@ -286,8 +348,11 @@ class ShopCog(commands.Cog):
                     pass
                 await self.db.set_receipt_thread_id(interaction.user.id, int(receipt_thread.id))
             if receipt_thread and order_id:
-                rec_embed = discord.Embed(title=f"Order â€” {interaction.user}", description=embed_desc, color=discord.Color.orange())
+                rec_embed = discord.Embed(title=f"Order \u2014 {interaction.user}", description=embed_desc, color=discord.Color.orange())
                 rec_embed.add_field(name="Status", value="Open", inline=False)
+                # Normalize title and sanitize to avoid mojibake
+                rec_embed.title = f"Order \u2014 {interaction.user}"
+                rec_embed = self._sanitize_embed(rec_embed)
                 rec_msg = await receipt_thread.send(embed=rec_embed, view=UserOrderActions(self, int(order_id), int(interaction.user.id)))
                 await self.db.set_order_thread(int(order_id), int(receipt_thread.id), int(rec_msg.id))
         except Exception:
@@ -308,7 +373,19 @@ class ShopCog(commands.Cog):
 
         if lines:
             cart_desc = "\n".join(
-                f"â€¢ **{ln['name']}** x{ln['qty']} â€” {self.sheet.format_cp(int(ln['price_cp']))} each"
+                f"\u2022 **{ln['name']}** x{ln['qty']} \u2014 {self.sheet.format_cp(int(ln['price_cp']))} each"
+                for ln in lines
+            )
+            total = sum(int(ln["qty"]) * int(ln["price_cp"]) for ln in lines)
+            cart_desc += f"\n\n**Total:** {self.sheet.format_cp(total)}"
+        else:
+            cart_desc = "*(empty)*"
+        if active_char:
+            cart_desc += f"\n\nSending to Character: {active_char}"
+        # Rebuild cart description with explicit Unicode to avoid mojibake
+        if lines:
+            cart_desc = "\n".join(
+                f"\u2022 **{ln['name']}** x{ln['qty']} \u2014 {self.sheet.format_cp(int(ln['price_cp']))} each"
                 for ln in lines
             )
             total = sum(int(ln["qty"]) * int(ln["price_cp"]) for ln in lines)
@@ -429,6 +506,9 @@ class ShopCog(commands.Cog):
         btn_manage_cart = discord.ui.Button(label="ðŸ›’ Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=2)
         btn_manage_chars = discord.ui.Button(label="ðŸ‘¤ Add / Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=2)
 
+        # Normalize labels to ASCII/escaped Unicode
+        btn_manage_cart.label = "\U0001F6D2 Manage Cart"
+        btn_manage_chars.label = "Add / Manage Characters"
         async def on_manage_cart(i: discord.Interaction):
             await i.response.defer(ephemeral=True)
             embed2, view2 = await self._render_manage_cart(i.user)
@@ -456,6 +536,9 @@ class ShopCog(commands.Cog):
             disabled=not lines,
         )
 
+        # Normalize action button labels
+        btn_clear.label = "\U0001F9F9 Clear Cart"
+        btn_order.label = "\u2705 Order Items"
         async def on_clear(i: discord.Interaction):
             await i.response.defer(ephemeral=True)
             await self.db.clear_cart(i.user.id)
@@ -481,7 +564,16 @@ class ShopCog(commands.Cog):
                 )
 
             desc = "\n".join(
-                f"â€¢ **{ln['name']}** x{ln['qty']} â€” {self.sheet.format_cp(int(ln['price_cp']))} each"
+                f"\u2022 **{ln['name']}** x{ln['qty']} \u2014 {self.sheet.format_cp(int(ln['price_cp']))} each"
+                for ln in lines_now
+            )
+            total = sum(int(ln["qty"]) * int(ln["price_cp"]) for ln in lines_now)
+            desc += f"\n\n**Total:** {self.sheet.format_cp(total)}"
+            if active_now:
+                desc += f"\n**Character:** {active_now}"
+            # Rebuild desc with explicit Unicode to avoid mojibake
+            desc = "\n".join(
+                f"\u2022 **{ln['name']}** x{ln['qty']} \u2014 {self.sheet.format_cp(int(ln['price_cp']))} each"
                 for ln in lines_now
             )
             total = sum(int(ln["qty"]) * int(ln["price_cp"]) for ln in lines_now)
@@ -489,14 +581,15 @@ class ShopCog(commands.Cog):
             if active_now:
                 desc += f"\n**Character:** {active_now}"
             order_embed = discord.Embed(
-                title=f"Order — {i.user}", description=desc, color=discord.Color.orange()
+                title=f"Order \u2014 {i.user}", description=desc, color=discord.Color.orange()
             )
+            order_embed = self._sanitize_embed(order_embed)
             order_msg = await channel.send(embed=order_embed)
             order_id = await self.db.create_order_from_cart(i.user.id, order_msg.id)
             await order_msg.edit(view=TicketActions(self))
             # Confirm to user
             try:
-                await i.followup.send("✅ Order sent.", ephemeral=True)
+                await i.followup.send("? Order sent.", ephemeral=True)
             except Exception:
                 pass
             # Post/update receipt in a private thread in this channel
@@ -527,12 +620,26 @@ class ShopCog(commands.Cog):
         )
         if lines:
             desc = "\n".join(
-                f"â€¢ [{ln['id']}] {ln['name']} x{ln['qty']} â€” {self.sheet.format_cp(int(ln['price_cp']))} each"
+                f"\u2022 [{ln['id']}] {ln['name']} x{ln['qty']} \u2014 {self.sheet.format_cp(int(ln['price_cp']))} each"
                 for ln in lines[:25]
             )
             embed.add_field(name="Lines", value=desc, inline=False)
         else:
             embed.add_field(name="Lines", value="(empty)", inline=False)
+        # Normalize Lines bullets and dash formatting to avoid mojibake
+        if lines:
+            try:
+                desc_clean = "\n".join(
+                    f"\u2022 [{ln['id']}] {ln['name']} x{ln['qty']} \u2014 {self.sheet.format_cp(int(ln['price_cp']))} each"
+                    for ln in lines[:25]
+                )
+                others = [(f.name, f.value, f.inline) for f in embed.fields if f.name != "Lines"]
+                embed.clear_fields()
+                for n, v, inline in others:
+                    embed.add_field(name=n, value=v, inline=inline)
+                embed.add_field(name="Lines", value=desc_clean, inline=False)
+            except Exception:
+                pass
 
         view = discord.ui.View(timeout=300)
         if lines:
@@ -552,6 +659,9 @@ class ShopCog(commands.Cog):
             btn_edit = discord.ui.Button(label="âœï¸ Edit Qty", style=discord.ButtonStyle.primary, row=1)
             btn_remove = discord.ui.Button(label="ðŸ—‘ Remove Line", style=discord.ButtonStyle.danger, row=1)
 
+            # Normalize per-line action labels
+            btn_edit.label = "Edit Qty"
+            btn_remove.label = "\U0001F5D1 Remove Line"
             async def on_edit(i: discord.Interaction):
                 if not line_select.values:
                     return await i.response.send_message("Pick a line first.", ephemeral=True)
@@ -627,9 +737,20 @@ class ShopCog(commands.Cog):
             color=discord.Color.blurple(),
         )
         if chars:
-            embed.add_field(name="Characters", value="\n".join(f"â€¢ {c}" for c in chars[:25]), inline=False)
+            embed.add_field(name="Characters", value="\n".join(f"\u2022 {c}" for c in chars[:25]), inline=False)
         else:
             embed.add_field(name="Characters", value="(none)", inline=False)
+        # Normalize Characters list bullets to explicit Unicode to avoid mojibake
+        if chars:
+            try:
+                vals = "\n".join(f"\u2022 {c}" for c in chars[:25])
+                others = [(f.name, f.value, f.inline) for f in embed.fields if f.name != "Characters"]
+                embed.clear_fields()
+                for n, v, inline in others:
+                    embed.add_field(name=n, value=v, inline=inline)
+                embed.add_field(name="Characters", value=vals, inline=False)
+            except Exception:
+                pass
 
         view = discord.ui.View(timeout=300)
         if chars:
@@ -773,6 +894,11 @@ class ShopCog(commands.Cog):
                 }
             )
         n = await self.db.upsert_items(items)
+        # Clean message without mojibake + early return to skip old text
+        await interaction.followup.send(
+            f"\u2705 Synced {n} item(s) from Sheets into the bot.", ephemeral=True
+        )
+        return
         await interaction.followup.send(
             f"âœ… Synced {n} item(s) from Sheets into the bot.", ephemeral=True
         )
@@ -789,6 +915,9 @@ class ShopCog(commands.Cog):
             )
         await interaction.response.defer(ephemeral=True)
         await self.db.factory_reset()
+        # Clean message without mojibake + early return to skip old text
+        await interaction.followup.send("\u2705 Local database reset.", ephemeral=True)
+        return
         await interaction.followup.send("âœ… Local database reset.", ephemeral=True)
 
 
@@ -798,6 +927,11 @@ async def setup(bot: commands.Bot):
     await bot.add_cog(cog)
     bot.add_view(TicketActions(cog))  # register persistent view
     bot.loop.create_task(cog.initial_sync())
+
+
+
+
+
 
 
 
