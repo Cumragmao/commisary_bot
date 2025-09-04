@@ -1,4 +1,4 @@
-# cogs/shop.py
+﻿# cogs/shop.py
 
 import os
 import asyncio
@@ -65,7 +65,22 @@ class TicketActions(discord.ui.View):
             await i.message.edit(embed=emb, view=None)
         except Exception:
             pass
-        await i.followup.send("✅ Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
+        # Update shopper receipt thread, if present
+        try:
+            thr = await self.cog.db.get_order_thread(order_id)
+            thread_id = int(thr.get("thread_channel_id") or 0)
+            msg_id = int(thr.get("thread_message_id") or 0)
+            if thread_id and msg_id and i.guild:
+                tchan = i.guild.get_channel(thread_id)
+                if isinstance(tchan, discord.Thread):
+                    tmsg = await tchan.fetch_message(msg_id)
+                    temb = tmsg.embeds[0] if tmsg.embeds else discord.Embed(title="Order Receipt")
+                    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                    temb.add_field(name="Status", value=f"âœ… Fulfilled by {i.user} at {ts}", inline=False)
+                    await tmsg.edit(embed=temb, view=None)
+        except Exception:
+            pass
+        await i.followup.send("âœ… Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
 
     @discord.ui.button(style=discord.ButtonStyle.danger, label="Cancel", custom_id="order_cancel")
     async def cancel(self, i: discord.Interaction, button: discord.ui.Button):
@@ -98,7 +113,22 @@ class TicketActions(discord.ui.View):
             await i.message.edit(embed=emb, view=None)
         except Exception:
             pass
-        await i.followup.send("🛑 Cancelled. Logged to Sheets.", ephemeral=True)
+        # Update shopper receipt thread, if present
+        try:
+            thr = await self.cog.db.get_order_thread(order_id)
+            thread_id = int(thr.get("thread_channel_id") or 0)
+            msg_id = int(thr.get("thread_message_id") or 0)
+            if thread_id and msg_id and i.guild:
+                tchan = i.guild.get_channel(thread_id)
+                if isinstance(tchan, discord.Thread):
+                    tmsg = await tchan.fetch_message(msg_id)
+                    temb = tmsg.embeds[0] if tmsg.embeds else discord.Embed(title="Order Receipt")
+                    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                    temb.add_field(name="Status", value=f"ðŸ›‘ Cancelled by {i.user} at {ts}", inline=False)
+                    await tmsg.edit(embed=temb, view=None)
+        except Exception:
+            pass
+        await i.followup.send("ðŸ›‘ Cancelled. Logged to Sheets.", ephemeral=True)
 
 
 class UserOrderActions(discord.ui.View):
@@ -145,11 +175,11 @@ class UserOrderActions(discord.ui.View):
         try:
             temb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order Receipt")
             ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-            temb.add_field(name="Status", value=f"🛑 Cancelled by {i.user} at {ts}", inline=False)
+            temb.add_field(name="Status", value=f"ðŸ›‘ Cancelled by {i.user} at {ts}", inline=False)
             await i.message.edit(embed=temb, view=None)
         except Exception:
             pass
-        await i.followup.send("🛑 Order cancelled.", ephemeral=True)
+        await i.followup.send("ðŸ›‘ Order cancelled.", ephemeral=True)
 
 
 class ShopCog(commands.Cog):
@@ -197,7 +227,7 @@ class ShopCog(commands.Cog):
         msg_id = self.panels.get(interaction.user.id)
         if msg_id:
             return msg_id
-        msg = await interaction.followup.send("Loading shop…", ephemeral=True)
+        msg = await interaction.followup.send("Loading shopâ€¦", ephemeral=True)
         self.panels[interaction.user.id] = msg.id
         return msg.id
 
@@ -236,7 +266,7 @@ class ShopCog(commands.Cog):
                     pass
                 await self.db.set_receipt_thread_id(interaction.user.id, int(receipt_thread.id))
             if receipt_thread and order_id:
-                rec_embed = discord.Embed(title=f"Order — {interaction.user}", description=embed_desc, color=discord.Color.orange())
+                rec_embed = discord.Embed(title=f"Order â€” {interaction.user}", description=embed_desc, color=discord.Color.orange())
                 rec_embed.add_field(name="Status", value="Open", inline=False)
                 rec_msg = await receipt_thread.send(embed=rec_embed, view=UserOrderActions(self, int(order_id), int(interaction.user.id)))
                 await self.db.set_order_thread(int(order_id), int(receipt_thread.id), int(rec_msg.id))
@@ -258,7 +288,7 @@ class ShopCog(commands.Cog):
 
         if lines:
             cart_desc = "\n".join(
-                f"• **{ln['name']}** x{ln['qty']} — {self.sheet.format_cp(int(ln['price_cp']))} each"
+                f"â€¢ **{ln['name']}** x{ln['qty']} â€” {self.sheet.format_cp(int(ln['price_cp']))} each"
                 for ln in lines
             )
             total = sum(int(ln["qty"]) * int(ln["price_cp"]) for ln in lines)
@@ -376,8 +406,8 @@ class ShopCog(commands.Cog):
         # (inline per-line cart controls removed)
 
         # Row 2: navigation buttons to subviews
-        btn_manage_cart = discord.ui.Button(label="🛒 Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=2)
-        btn_manage_chars = discord.ui.Button(label="👤 Add / Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=2)
+        btn_manage_cart = discord.ui.Button(label="ðŸ›’ Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=2)
+        btn_manage_chars = discord.ui.Button(label="ðŸ‘¤ Add / Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=2)
 
         async def on_manage_cart(i: discord.Interaction):
             await i.response.defer(ephemeral=True)
@@ -396,10 +426,10 @@ class ShopCog(commands.Cog):
 
         row = 3
         btn_clear = discord.ui.Button(
-            label="🧹 Clear Cart", style=discord.ButtonStyle.secondary, custom_id="cart_clear", row=row
+            label="ðŸ§¹ Clear Cart", style=discord.ButtonStyle.secondary, custom_id="cart_clear", row=row
         )
         btn_order = discord.ui.Button(
-            label="✅ Order Items",
+            label="âœ… Order Items",
             style=discord.ButtonStyle.success,
             custom_id="cart_order",
             row=row,
@@ -431,7 +461,7 @@ class ShopCog(commands.Cog):
                 )
 
             desc = "\n".join(
-                f"• **{ln['name']}** x{ln['qty']} — {self.sheet.format_cp(int(ln['price_cp']))} each"
+                f"â€¢ **{ln['name']}** x{ln['qty']} â€” {self.sheet.format_cp(int(ln['price_cp']))} each"
                 for ln in lines_now
             )
             total = sum(int(ln["qty"]) * int(ln["price_cp"]) for ln in lines_now)
@@ -442,21 +472,17 @@ class ShopCog(commands.Cog):
                 title=f"Order — {i.user}", description=desc, color=discord.Color.orange()
             )
             order_msg = await channel.send(embed=order_embed)
-            await self.db.create_order_from_cart(i.user.id, order_msg.id)
+            order_id = await self.db.create_order_from_cart(i.user.id, order_msg.id)
             await order_msg.edit(view=TicketActions(self))
-            # Confirm to user and optionally create a private thread for tracking
+            # Confirm to user
             try:
                 await i.followup.send("✅ Order sent.", ephemeral=True)
             except Exception:
                 pass
+            # Post/update receipt in a private thread in this channel
             try:
-                thread_name = f"order-{i.user.name}-{order_msg.id}"
-                thread = await channel.create_thread(name=thread_name, type=discord.ChannelType.private_thread, invitable=False)
-                try:
-                    await thread.add_user(i.user)
-                except Exception:
-                    pass
-                await thread.send(f"Order created by {i.user.mention}. Ticket: {order_msg.jump_url}")
+                if order_id:
+                    await self._post_receipt(i, int(order_id), desc)
             except Exception:
                 pass
 
@@ -481,7 +507,7 @@ class ShopCog(commands.Cog):
         )
         if lines:
             desc = "\n".join(
-                f"• [{ln['id']}] {ln['name']} x{ln['qty']} — {self.sheet.format_cp(int(ln['price_cp']))} each"
+                f"â€¢ [{ln['id']}] {ln['name']} x{ln['qty']} â€” {self.sheet.format_cp(int(ln['price_cp']))} each"
                 for ln in lines[:25]
             )
             embed.add_field(name="Lines", value=desc, inline=False)
@@ -503,8 +529,8 @@ class ShopCog(commands.Cog):
             line_select.callback = on_pick
             view.add_item(line_select)
 
-            btn_edit = discord.ui.Button(label="✏️ Edit Qty", style=discord.ButtonStyle.primary, row=1)
-            btn_remove = discord.ui.Button(label="🗑 Remove Line", style=discord.ButtonStyle.danger, row=1)
+            btn_edit = discord.ui.Button(label="âœï¸ Edit Qty", style=discord.ButtonStyle.primary, row=1)
+            btn_remove = discord.ui.Button(label="ðŸ—‘ Remove Line", style=discord.ButtonStyle.danger, row=1)
 
             async def on_edit(i: discord.Interaction):
                 if not line_select.values:
@@ -581,7 +607,7 @@ class ShopCog(commands.Cog):
             color=discord.Color.blurple(),
         )
         if chars:
-            embed.add_field(name="Characters", value="\n".join(f"• {c}" for c in chars[:25]), inline=False)
+            embed.add_field(name="Characters", value="\n".join(f"â€¢ {c}" for c in chars[:25]), inline=False)
         else:
             embed.add_field(name="Characters", value="(none)", inline=False)
 
@@ -728,7 +754,7 @@ class ShopCog(commands.Cog):
             )
         n = await self.db.upsert_items(items)
         await interaction.followup.send(
-            f"✅ Synced {n} item(s) from Sheets into the bot.", ephemeral=True
+            f"âœ… Synced {n} item(s) from Sheets into the bot.", ephemeral=True
         )
 
     @app_commands.command(
@@ -743,7 +769,7 @@ class ShopCog(commands.Cog):
             )
         await interaction.response.defer(ephemeral=True)
         await self.db.factory_reset()
-        await interaction.followup.send("✅ Local database reset.", ephemeral=True)
+        await interaction.followup.send("âœ… Local database reset.", ephemeral=True)
 
 
 # ---------- extension entry point ----------
@@ -752,4 +778,8 @@ async def setup(bot: commands.Bot):
     await bot.add_cog(cog)
     bot.add_view(TicketActions(cog))  # register persistent view
     bot.loop.create_task(cog.initial_sync())
+
+
+
+
 
