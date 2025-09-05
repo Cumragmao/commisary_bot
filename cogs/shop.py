@@ -8,6 +8,7 @@ from discord.ext import commands
 from typing import Optional
 from sheets.manager import SheetManager
 from utils.db import DB
+from utils.validation import normalize_character_name
 
 SHEET_NAME = os.getenv("GOOGLE_SHEET_NAME", "Stonewall_Commisary")
 SHOPKEEPER_ROLE_ID = int(os.getenv("SHOPKEEPER_ROLE_ID", "0"))
@@ -793,13 +794,15 @@ class ShopCog(commands.Cog):
                 def __init__(self, cog: "ShopCog"):
                     super().__init__(timeout=300)
                     self.cog = cog
-                    self.name = discord.ui.TextInput(label="New name", max_length=64)
+                    self.name = discord.ui.TextInput(label="New name", max_length=12)
                     self.add_item(self.name)
                 async def on_submit(self, mi: discord.Interaction):
                     await mi.response.defer(ephemeral=True)
-                    new = str(self.name.value).strip()
-                    if not new:
-                        return await mi.followup.send("Name cannot be empty.", ephemeral=True)
+                    raw = str(self.name.value).strip()
+                    try:
+                        new = normalize_character_name(raw)
+                    except ValueError as e:
+                        return await mi.followup.send(str(e), ephemeral=True)
                     await self.cog.db.rename_character(mi.user.id, old, new)
                     await self.cog.db.set_active_character(mi.user.id, new)
                     embed2, view2 = await self.cog._render_manage_chars(mi.user)
@@ -832,13 +835,15 @@ class ShopCog(commands.Cog):
                 def __init__(self, cog: "ShopCog"):
                     super().__init__(timeout=300)
                     self.cog = cog
-                    self.name = discord.ui.TextInput(label="Character Name", max_length=64)
+                    self.name = discord.ui.TextInput(label="Character Name", max_length=12)
                     self.add_item(self.name)
                 async def on_submit(self, mi: discord.Interaction):
                     await mi.response.defer(ephemeral=True)
-                    name = str(self.name.value).strip()
-                    if not name:
-                        return await mi.followup.send("Name cannot be empty.", ephemeral=True)
+                    raw = str(self.name.value).strip()
+                    try:
+                        name = normalize_character_name(raw)
+                    except ValueError as e:
+                        return await mi.followup.send(str(e), ephemeral=True)
                     await self.cog.db.add_character(mi.user.id, name)
                     await self.cog.db.set_active_character(mi.user.id, name)
                     embed2, view2 = await self.cog._render_manage_chars(mi.user)

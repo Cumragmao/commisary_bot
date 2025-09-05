@@ -4,6 +4,7 @@ import sqlite3
 import asyncio
 from pathlib import Path
 from typing import Iterable, Optional, Dict, Any, List
+from utils.validation import normalize_character_name
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -423,14 +424,15 @@ class DB:
     async def add_character(self, user_id: int, name: str) -> None:
         def _add():
             conn = self._connect()
+            norm = normalize_character_name(name)
             conn.execute(
                 "INSERT OR IGNORE INTO characters(user_id, name) VALUES(?, ?)",
-                (user_id, name.strip()),
+                (user_id, norm),
             )
             # If no active character set, set this one
             conn.execute(
                 "INSERT INTO user_settings(user_id, active_character) VALUES(?, ?)\n                 ON CONFLICT(user_id) DO UPDATE SET active_character = CASE\n                   WHEN user_settings.active_character = '' THEN excluded.active_character\n                   ELSE user_settings.active_character END",
-                (user_id, name.strip()),
+                (user_id, norm),
             )
             conn.commit()
         await self._run(_add)
@@ -459,14 +461,17 @@ class DB:
     async def set_active_character(self, user_id: int, name: str) -> None:
         def _set():
             conn = self._connect()
+            raw = str(name).strip()
+            cur = conn.execute("SELECT 1 FROM characters WHERE user_id=? AND name=?", (user_id, raw))
+            target = raw if cur.fetchone() else normalize_character_name(name)
             # Ensure it exists
             conn.execute(
                 "INSERT OR IGNORE INTO characters(user_id, name) VALUES(?, ?)",
-                (user_id, name.strip()),
+                (user_id, target),
             )
             conn.execute(
                 "INSERT INTO user_settings(user_id, active_character) VALUES(?, ?)\n                 ON CONFLICT(user_id) DO UPDATE SET active_character=excluded.active_character",
-                (user_id, name.strip()),
+                (user_id, target),
             )
             conn.commit()
         await self._run(_set)
@@ -487,7 +492,7 @@ class DB:
         def _rename():
             conn = self._connect()
             old = old_name.strip()
-            new = new_name.strip()
+            new = normalize_character_name(new_name)
             if not new:
                 return
             # If the target name exists already, just switch active and delete the old
