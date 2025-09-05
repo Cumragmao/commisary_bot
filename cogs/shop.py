@@ -75,7 +75,7 @@ class TicketActions(discord.ui.View):
                     tmsg = await tchan.fetch_message(msg_id)
                     temb = tmsg.embeds[0] if tmsg.embeds else discord.Embed(title="Order Receipt")
                     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                    temb.add_field(name="Status", value=f"âœ… Fulfilled by {i.user} at {ts}", inline=False)
+                    temb.add_field(name="Status", value=f"{EMOJI_CHECK} Fulfilled by {i.user} at {ts}", inline=False)
                     await tmsg.edit(embed=temb, view=None)
 
                     # Tag the order owner about fulfillment
@@ -88,9 +88,9 @@ class TicketActions(discord.ui.View):
             pass
 
         # Final confirmation to the shopkeeper
-        await i.followup.send("\u2705 Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
+        await i.followup.send(f"\u2705 Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
         return
-        await i.followup.send(" Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
+        await i.followup.send(f"{EMOJI_CHECK} Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
     @discord.ui.button(style=discord.ButtonStyle.danger, label="Cancel", custom_id="order_cancel")
     async def cancel(self, i: discord.Interaction, button: discord.ui.Button):
         await i.response.defer(ephemeral=True)
@@ -128,7 +128,7 @@ class TicketActions(discord.ui.View):
                     await tmsg.edit(embed=temb, view=None)
         except Exception:
             pass
-        await i.followup.send("{EMOJI_CANCEL} Cancelled. Logged to Sheets.", ephemeral=True)
+        await i.followup.send(f"{EMOJI_CANCEL} Cancelled. Logged to Sheets.", ephemeral=True)
 
 class UserOrderActions(discord.ui.View):
     def __init__(self, cog: "ShopCog", order_id: int, owner_id: int):
@@ -509,8 +509,8 @@ class ShopCog(commands.Cog):
         # (inline per-line cart controls removed)
 
         # Row 2: navigation buttons to subviews
-        btn_manage_cart = discord.ui.Button(label="ðŸ›’ Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=2)
-        btn_manage_chars = discord.ui.Button(label="ðŸ‘¤ Add / Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=2)
+        btn_manage_cart = discord.ui.Button(label="ÃƒÂ°Ã…Â¸Ã¢â‚¬ÂºÃ¢â‚¬â„¢ Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=2)
+        btn_manage_chars = discord.ui.Button(label="ÃƒÂ°Ã…Â¸Ã¢â‚¬ËœÃ‚Â¤ Add / Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=2)
 
         # Normalize labels to ASCII/escaped Unicode
         btn_manage_cart.label = f"{EMOJI_CART} Manage Cart"
@@ -529,10 +529,10 @@ class ShopCog(commands.Cog):
         view.add_item(btn_manage_chars)
         row = 3
         btn_clear = discord.ui.Button(
-            label="ðŸ§¹ Clear Cart", style=discord.ButtonStyle.secondary, custom_id="cart_clear", row=row
+            label="ÃƒÂ°Ã…Â¸Ã‚Â§Ã‚Â¹ Clear Cart", style=discord.ButtonStyle.secondary, custom_id="cart_clear", row=row
         )
         btn_order = discord.ui.Button(
-            label="âœ… Order Items",
+            label="ÃƒÂ¢Ã…â€œÃ¢â‚¬Â¦ Order Items",
             style=discord.ButtonStyle.success,
             custom_id="cart_order",
             row=row,
@@ -623,8 +623,8 @@ class ShopCog(commands.Cog):
                 await i.response.defer(ephemeral=True)
             line_select.callback = on_pick
             view.add_item(line_select)
-            btn_edit = discord.ui.Button(label="âœï¸ Edit Qty", style=discord.ButtonStyle.primary, row=1)
-            btn_remove = discord.ui.Button(label="ðŸ—‘ Remove Line", style=discord.ButtonStyle.danger, row=1)
+            btn_edit = discord.ui.Button(label="ÃƒÂ¢Ã…â€œÃ‚ÂÃƒÂ¯Ã‚Â¸Ã‚Â Edit Qty", style=discord.ButtonStyle.primary, row=1)
+            btn_remove = discord.ui.Button(label="ÃƒÂ°Ã…Â¸Ã¢â‚¬â€Ã¢â‚¬Ëœ Remove Line", style=discord.ButtonStyle.danger, row=1)
 
             # Normalize per-line action labels
             btn_edit.label = "Edit Qty"
@@ -849,7 +849,7 @@ class ShopCog(commands.Cog):
         )
         return
         await interaction.followup.send(
-            f"âœ… Synced {n} item(s) from Sheets into the bot.", ephemeral=True
+            f"{EMOJI_CHECK} Synced {n} item(s) from Sheets into the bot.", ephemeral=True
         )
     @app_commands.command(
         name="shop_factoryreset",
@@ -867,7 +867,7 @@ class ShopCog(commands.Cog):
         # Clean message without mojibake + early return to skip old text
         await interaction.followup.send(f"{EMOJI_CHECK} Local database reset.", ephemeral=True)
         return
-        await interaction.followup.send("âœ… Local database reset.", ephemeral=True)
+        await interaction.followup.send(f"{EMOJI_CHECK} Local database reset.", ephemeral=True)
 
 # ---------- extension entry point ----------
 
