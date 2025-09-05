@@ -473,10 +473,14 @@ class ShopCog(commands.Cog):
             ph = active_char or "Choose Character"
             char_select = discord.ui.Select(placeholder=ph, options=char_options, row=0)
             async def on_pick_char(i: discord.Interaction):
-
-                # Set active character silently without re-rendering
+                # Set the active character and refresh the panel so the label updates
                 await i.response.defer(ephemeral=True)
                 await self.db.set_active_character(i.user.id, char_select.values[0])
+                try:
+                    embed2, view2 = await self._render_panel(i.user)
+                    await self._edit_panel(i, embed2, view2)
+                except Exception:
+                    pass
             char_select.callback = on_pick_char
             view.add_item(char_select)
         if items:
@@ -592,6 +596,8 @@ class ShopCog(commands.Cog):
 
         # Normalize action button labels
         btn_clear.label = "\U0001F9F9 Clear Cart"
+        # Disable Clear Cart when the cart is empty
+        btn_clear.disabled = not bool(lines)
         btn_order.label = "\u2705 Order Items"
         async def on_clear(i: discord.Interaction):
             await i.response.defer(ephemeral=True)
@@ -760,12 +766,16 @@ class ShopCog(commands.Cog):
             options = [discord.SelectOption(label="(no characters)", value="none", description="Add one below")]
             char_select = discord.ui.Select(placeholder="Choose a character", options=options, row=0, disabled=True)
         async def on_pick(i: discord.Interaction):
-
-            # Set active character silently; do not re-render to preserve selection
+            # Set active character and refresh this view so "Active:" updates
             await i.response.defer(ephemeral=True)
             val = char_select.values[0]
             if val:
                 await self.db.set_active_character(i.user.id, val)
+            try:
+                embed2, view2 = await self._render_manage_chars(i.user)
+                await self._edit_panel(i, embed2, view2)
+            except Exception:
+                pass
         char_select.callback = on_pick
         view.add_item(char_select)
         btn_rename = discord.ui.Button(label="Rename", style=discord.ButtonStyle.primary, row=1, disabled=not bool(chars))
