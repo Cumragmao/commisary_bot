@@ -128,7 +128,7 @@ class TicketActions(discord.ui.View):
                     await tmsg.edit(embed=temb, view=None)
         except Exception:
             pass
-        await i.followup.send(f"{EMOJI_CANCEL} Cancelled. Logged to Sheets.", ephemeral=True)
+        await i.followup.send(f"Order Cancelled.", ephemeral=True)
 
 class UserOrderActions(discord.ui.View):
     def __init__(self, cog: "ShopCog", order_id: int, owner_id: int):
