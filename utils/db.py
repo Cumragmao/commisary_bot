@@ -106,6 +106,10 @@ class DB:
             except Exception:
                 pass
             try:
+                self._conn.execute("ALTER TABLE orders ADD COLUMN character_name TEXT NOT NULL DEFAULT ''")
+            except Exception:
+                pass
+            try:
                 self._conn.execute("ALTER TABLE user_settings ADD COLUMN receipt_thread_id INTEGER NOT NULL DEFAULT 0")
             except Exception:
                 pass
@@ -332,7 +336,7 @@ class DB:
 
     # removed unused cart_total_cp
 
-    async def create_order_from_cart(self, user_id: int, message_id: int) -> Optional[int]:
+    async def create_order_from_cart(self, user_id: int, message_id: int, character_name: str = "") -> Optional[int]:
         def _create():
             conn = self._connect()
             # Ensure there is a cart to convert
@@ -355,11 +359,18 @@ class DB:
                     "UPDATE orders SET message_id=? WHERE order_id=?",
                     (message_id, order_id),
                 )
+                # If a character name is provided, update it as well
+                if character_name:
+                    conn.execute(
+                        "UPDATE orders SET character_name=? WHERE order_id=?",
+                        (character_name, order_id),
+                    )
             else:
                 # Create a fresh open order
                 cur2 = conn.execute(
-                    "INSERT INTO orders(user_id, message_id, status) VALUES(?, ?, 'open')",
-                    (user_id, message_id),
+                    "INSERT INTO orders(user_id, message_id, status, character_name) VALUES(?, ?, 'open', ?)
+                    ",
+                    (user_id, message_id, character_name or ""),
                 )
                 order_id = int(cur2.lastrowid)
 
@@ -378,6 +389,24 @@ class DB:
             conn.commit()
             return order_id
         return await self._run(_create)
+
+    async def get_open_order_for_user(self, user_id: int) -> Optional[Dict[str, Any]]:
+        def _get():
+            conn = self._connect()
+            cur = conn.execute(
+                "SELECT * FROM orders WHERE user_id=? AND status='open' ORDER BY created_at LIMIT 1",
+                (user_id,),
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+        return await self._run(_get)
+
+    async def update_order_character_name(self, order_id: int, new_name: str) -> None:
+        def _upd():
+            conn = self._connect()
+            conn.execute("UPDATE orders SET character_name=? WHERE order_id=?", (new_name or "", int(order_id)))
+            conn.commit()
+        await self._run(_upd)
 
     async def set_order_thread(self, order_id: int, thread_channel_id: int, thread_message_id: int) -> None:
         def _set():

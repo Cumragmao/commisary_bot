@@ -164,6 +164,81 @@ class UserOrderActions(discord.ui.View):
         self.cog = cog
         self.order_id = order_id
         self.owner_id = owner_id
+    @discord.ui.button(style=discord.ButtonStyle.secondary, label="Edit Order", custom_id="user_edit")
+    async def user_edit(self, i: discord.Interaction, button: discord.ui.Button):
+        await i.response.defer(ephemeral=True)
+        # Only order owner may edit
+        if int(i.user.id) != int(self.owner_id):
+            return await i.followup.send("Only the order owner can edit.", ephemeral=True)
+        order = await self.cog.db.get_order_by_id(self.order_id)
+        if not order or str(order.get("status")) != "open":
+            return await i.followup.send("This order is no longer open.", ephemeral=True)
+        # Time-gate editing (15 minutes)
+        try:
+            created_at = int(order.get("created_at") or 0)
+        except Exception:
+            created_at = 0
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        if created_at and now_ts - created_at > 15 * 60:
+            return await i.followup.send("Editing window has expired.", ephemeral=True)
+
+        # Move order lines back into cart and cancel order
+        lines = await self.cog.db.get_lines(self.order_id)
+        for ln in lines:
+            try:
+                await self.cog.db.add_to_cart(
+                    i.user.id,
+                    str(ln.get("item_id")),
+                    str(ln.get("name")),
+                    int(ln.get("qty") or 0),
+                    int(ln.get("price_cp") or 0),
+                    ln.get("purpose") or "",
+                )
+            except Exception:
+                pass
+        # Optionally log cancellation to Sheets
+        try:
+            await self.cog.sheet.log_lines_to_requests(
+                lines=lines,
+                discord_id=int(self.owner_id),
+                discord_name=str(i.user),
+                ticket_id=int(order.get("message_id") or 0),
+                status="Cancelled",
+                assigned_to=str(i.user),
+                decrement_stock=False,
+            )
+        except Exception:
+            pass
+        await self.cog.db.close_order(self.order_id, "cancelled")
+
+        # Update the orders channel ticket
+        try:
+            ocid = await self.cog.get_orders_channel_id()
+            ch = i.guild.get_channel(ocid) if i.guild else None
+            if ch and int(order.get("message_id") or 0):
+                msg = await ch.fetch_message(int(order["message_id"]))
+                emb = msg.embeds[0] if msg.embeds else discord.Embed(title="Order")
+                ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                self.cog._set_status_field(emb, f"{EMOJI_CANCEL} Cancelled by {i.user} (edit) at {ts}")
+                await msg.edit(embed=emb, view=None)
+        except Exception:
+            pass
+
+        # Update this receipt thread message
+        try:
+            temb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order Receipt")
+            ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            self.cog._set_status_field(temb, f"{EMOJI_CANCEL} Cancelled by {i.user} (edit) at {ts}")
+            await i.message.edit(embed=temb, view=None)
+        except Exception:
+            pass
+
+        await i.followup.send("Order moved back to cart for editing.", ephemeral=True)
+        try:
+            embed2, view2 = await self.cog._render_manage_cart(i.user)
+            await self.cog._edit_panel(i, embed2, view2)
+        except Exception:
+            pass
     @discord.ui.button(style=discord.ButtonStyle.danger, label="Cancel Order", custom_id="user_cancel")
     async def user_cancel(self, i: discord.Interaction, button: discord.ui.Button):
         await i.response.defer(ephemeral=True)
@@ -633,7 +708,7 @@ class ShopCog(commands.Cog):
             )
             order_embed = order_embed
             order_msg = await channel.send(embed=order_embed)
-            order_id = await self.db.create_order_from_cart(i.user.id, order_msg.id)
+            order_id = await self.db.create_order_from_cart(i.user.id, order_msg.id, character_name=str(active_now or ""))
             await order_msg.edit(view=TicketActions(self))
 
             # Confirm to user
@@ -727,8 +802,9 @@ class ShopCog(commands.Cog):
                         await self.cog._edit_panel(mi, embed2, view2)
                 await i.response.send_modal(EditQtyModal(self))
             async def on_remove(i: discord.Interaction):
+                await i.response.defer(ephemeral=True)
                 if not line_select.values:
-                    return await i.response.send_message("Pick a line first.", ephemeral=True)
+                    return await i.followup.send("Pick a line first.", ephemeral=True)
                 line_id = int(line_select.values[0])
                 await self.db.remove_cart_line(i.user.id, line_id)
                 embed2, view2 = await self._render_manage_cart(i.user)
@@ -805,6 +881,59 @@ class ShopCog(commands.Cog):
                         return await mi.followup.send(str(e), ephemeral=True)
                     await self.cog.db.rename_character(mi.user.id, old, new)
                     await self.cog.db.set_active_character(mi.user.id, new)
+                    # If an open order exists for this user attached to the old character, update it and its embeds
+                    try:
+                        order = await self.cog.db.get_open_order_for_user(mi.user.id)
+                        if order and str(order.get("character_name") or "") == str(old):
+                            await self.cog.db.update_order_character_name(int(order["order_id"]), new)
+                            # Update the orders channel ticket description's Character line
+                            ocid = await self.cog.get_orders_channel_id()
+                            ch = mi.guild.get_channel(ocid) if mi.guild else None
+                            if ch and int(order.get("message_id") or 0):
+                                try:
+                                    msg = await ch.fetch_message(int(order["message_id"]))
+                                    emb = msg.embeds[0] if msg.embeds else discord.Embed(title="Order")
+                                    desc = emb.description or ""
+                                    if "**Character:**" in desc:
+                                        # Replace the Character line
+                                        parts = desc.split("\n")
+                                        for idx, line in enumerate(parts):
+                                            if line.strip().startswith("**Character:**"):
+                                                parts[idx] = f"**Character:** {new}"
+                                                break
+                                        emb.description = "\n".join(parts)
+                                    await msg.edit(embed=emb)
+                                except Exception:
+                                    pass
+                            # Update receipt thread message description similarly
+                            try:
+                                thr = await self.cog.db.get_order_thread(int(order["order_id"]))
+                                thread_id = int(thr.get("thread_channel_id") or 0)
+                                msg_id = int(thr.get("thread_message_id") or 0)
+                                if thread_id and msg_id and mi.guild:
+                                    tchan = mi.guild.get_channel(thread_id)
+                                    if tchan is None:
+                                        try:
+                                            tchan = await mi.guild.fetch_channel(thread_id)
+                                        except Exception:
+                                            tchan = None
+                                    if isinstance(tchan, discord.Thread):
+                                        try:
+                                            tmsg = await tchan.fetch_message(msg_id)
+                                            temb = tmsg.embeds[0] if tmsg.embeds else discord.Embed(title="Order Receipt")
+                                            tdesc = temb.description or ""
+                                            if "**Character:**" in tdesc:
+                                                parts = tdesc.split("\n")
+                                                for idx, line in enumerate(parts):
+                                                    if line.strip().startswith("**Character:**"):
+                                                        parts[idx] = f"**Character:** {new}"
+                                                        break
+                                                temb.description = "\n".join(parts)
+                                            await tmsg.edit(embed=temb)
+                                        except Exception:
+                                            pass
+                            except Exception:
+                                pass
                     embed2, view2 = await self.cog._render_manage_chars(mi.user)
                     await self.cog._edit_panel(mi, embed2, view2)
             await i.response.send_modal(RenameModal(self))
@@ -820,6 +949,59 @@ class ShopCog(commands.Cog):
             async def yes_cb(ii: discord.Interaction):
                 await ii.response.defer(ephemeral=True)
                 await self.db.delete_character(ii.user.id, target)
+                # If an open order exists for this user attached to this character, cancel it and update embeds
+                try:
+                    order = await self.db.get_open_order_for_user(ii.user.id)
+                    if order and str(order.get("character_name") or "") == str(target):
+                        lines = await self.db.get_lines(int(order["order_id"]))
+                        try:
+                            await self.sheet.log_lines_to_requests(
+                                lines=lines,
+                                discord_id=int(order.get("user_id") or ii.user.id),
+                                discord_name=str(ii.user),
+                                ticket_id=int(order.get("message_id") or 0),
+                                status="Cancelled",
+                                assigned_to=str(ii.user),
+                                decrement_stock=False,
+                            )
+                        except Exception:
+                            pass
+                        await self.db.close_order(int(order["order_id"]), "cancelled")
+                        # Update order ticket
+                        try:
+                            ocid = await self.get_orders_channel_id()
+                            ch = ii.guild.get_channel(ocid) if ii.guild else None
+                            if ch and int(order.get("message_id") or 0):
+                                msg = await ch.fetch_message(int(order["message_id"]))
+                                emb = msg.embeds[0] if msg.embeds else discord.Embed(title="Order")
+                                ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                                self._set_status_field(emb, f"{EMOJI_CANCEL} Cancelled (character deleted) by {ii.user} at {ts}")
+                                await msg.edit(embed=emb, view=None)
+                        except Exception:
+                            pass
+                        # Update receipt thread if present
+                        try:
+                            thr = await self.db.get_order_thread(int(order["order_id"]))
+                            thread_id = int(thr.get("thread_channel_id") or 0)
+                            msg_id = int(thr.get("thread_message_id") or 0)
+                            if thread_id and msg_id and ii.guild:
+                                tchan = ii.guild.get_channel(thread_id)
+                                if tchan is None:
+                                    try:
+                                        tchan = await ii.guild.fetch_channel(thread_id)
+                                    except Exception:
+                                        tchan = None
+                                if isinstance(tchan, discord.Thread):
+                                    try:
+                                        tmsg = await tchan.fetch_message(msg_id)
+                                        temb = tmsg.embeds[0] if tmsg.embeds else discord.Embed(title="Order Receipt")
+                                        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                                        self._set_status_field(temb, f"{EMOJI_CANCEL} Cancelled (character deleted) by {ii.user} at {ts}")
+                                        await tmsg.edit(embed=temb, view=None)
+                                    except Exception:
+                                        pass
+                        except Exception:
+                            pass
                 embed2, view2 = await self._render_manage_chars(ii.user)
                 await self._edit_panel(ii, embed2, view2)
             async def no_cb(ii: discord.Interaction):
