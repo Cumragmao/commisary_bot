@@ -368,8 +368,7 @@ class DB:
             else:
                 # Create a fresh open order
                 cur2 = conn.execute(
-                    "INSERT INTO orders(user_id, message_id, status, character_name) VALUES(?, ?, 'open', ?)
-                    ",
+                    "INSERT INTO orders(user_id, message_id, status, character_name) VALUES(?, ?, 'open', ?)",
                     (user_id, message_id, character_name or ""),
                 )
                 order_id = int(cur2.lastrowid)

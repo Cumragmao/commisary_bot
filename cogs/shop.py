@@ -934,6 +934,10 @@ class ShopCog(commands.Cog):
                                             pass
                             except Exception:
                                 pass
+                    except Exception:
+                        # Swallow any unexpected errors while updating related order artifacts
+                        # (ticket message and receipt thread) after a rename.
+                        pass
                     embed2, view2 = await self.cog._render_manage_chars(mi.user)
                     await self.cog._edit_panel(mi, embed2, view2)
             await i.response.send_modal(RenameModal(self))
@@ -1002,6 +1006,9 @@ class ShopCog(commands.Cog):
                                         pass
                         except Exception:
                             pass
+                except Exception:
+                    # Ensure any issues during order cancellation updates don't break the UI refresh
+                    pass
                 embed2, view2 = await self._render_manage_chars(ii.user)
                 await self._edit_panel(ii, embed2, view2)
             async def no_cb(ii: discord.Interaction):

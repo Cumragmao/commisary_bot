@@ -12,6 +12,8 @@ TOKEN = os.getenv('DISCORD_TOKEN')
 GUILD_ID = int(os.getenv('GUILD_ID', '0'))
 
 intents = discord.Intents.default()
+# Needed for prefix commands (e.g., '!') to work in v2
+intents.message_content = True
 bot = commands.Bot(command_prefix='!', intents=intents)
 
 
