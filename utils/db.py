@@ -98,6 +98,10 @@ class DB:
             self._conn.executescript(SCHEMA)
             # simple migrations for new columns
             try:
+                self._conn.execute("ALTER TABLE orders ADD COLUMN fulfilled_at INTEGER NOT NULL DEFAULT 0")
+            except Exception:
+                pass
+            try:
                 self._conn.execute("ALTER TABLE orders ADD COLUMN thread_channel_id INTEGER NOT NULL DEFAULT 0")
             except Exception:
                 pass
@@ -574,7 +578,13 @@ class DB:
     async def close_order(self, order_id: int, status: str) -> None:
         def _update():
             conn = self._connect()
-            conn.execute("UPDATE orders SET status=? WHERE order_id=?", (status, order_id))
+            if str(status) == 'fulfilled':
+                conn.execute(
+                    "UPDATE orders SET status=?, fulfilled_at=strftime('%s','now') WHERE order_id=?",
+                    (status, order_id),
+                )
+            else:
+                conn.execute("UPDATE orders SET status=? WHERE order_id=?", (status, order_id))
             conn.commit()
         await self._run(_update)
 
@@ -622,3 +632,36 @@ class DB:
 
     async def get_shop_message_id(self) -> int:
         return await self.get_setting_int("shop_message_id")
+
+    # ---------- weekly limits helpers ----------
+    async def get_last_weekly_reset_ts(self) -> int:
+        val = await self.get_setting("weekly_last_reset_ts")
+        try:
+            return int(val)
+        except Exception:
+            return 0
+
+    async def set_last_weekly_reset_ts(self, ts: int) -> None:
+        await self.set_setting("weekly_last_reset_ts", str(int(ts)))
+
+    async def user_item_bought_since_reset(self, user_id: int, item_id: str, since_ts: int) -> int:
+        def _sum():
+            conn = self._connect()
+            cur = conn.execute(
+                """
+                SELECT COALESCE(SUM(ol.qty),0)
+                FROM orders o
+                JOIN order_lines ol ON o.order_id = ol.order_id
+                WHERE o.user_id=? AND o.status='fulfilled' AND ol.item_id=? AND o.fulfilled_at >= ?
+                """,
+                (user_id, item_id, int(since_ts)),
+            )
+            return int(cur.fetchone()[0])
+        return await self._run(_sum)
+
+    async def user_item_consumed_qty(self, user_id: int, item_id: str) -> int:
+        """Sum of pending (cart + open orders) plus fulfilled since last reset."""
+        pending = await self.user_item_pending_qty(user_id, item_id)
+        last = await self.get_last_weekly_reset_ts()
+        bought = await self.user_item_bought_since_reset(user_id, item_id, last)
+        return pending + bought

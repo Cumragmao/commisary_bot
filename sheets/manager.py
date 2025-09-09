@@ -34,6 +34,11 @@ class SheetManager:
         self.inventory_ws = self.sh.worksheet(inventory_name)
         self.req_log_ws = self.sh.worksheet(rl_name)
         self.config_ws = self.sh.worksheet("Config")
+        # Optional recipes worksheet (created on demand)
+        try:
+            self.recipes_ws = self.sh.worksheet(os.getenv("RECIPES_SHEET", "Recipes"))
+        except Exception:
+            self.recipes_ws = None
 
         # Concurrency guard for write ops
         self.lock = asyncio.Lock()
@@ -180,6 +185,133 @@ class SheetManager:
         async with self.lock:
             self.inventory_ws.append_row(row)
         return candidate
+
+    async def add_or_update_storefront_item(
+        self,
+        *,
+        item_id: str,
+        name: str,
+        price_cp: int,
+        weekly_max: int,
+        note: str = "",
+        category: str = "",
+        for_sale: bool = True,
+    ) -> None:
+        """Append or update a row in Storefront by Item ID.
+        Safe for setups where Storefront is manually maintained. No-op on failure.
+        """
+        async with self.lock:
+            try:
+                header = self.storefront_ws.row_values(1)
+                # Minimal set of columns we try to update
+                id_col = header.index("Item ID") + 1 if "Item ID" in header else None
+                name_col = header.index("Name") + 1 if "Name" in header else None
+                price_col = header.index("Price (cp)") + 1 if "Price (cp)" in header else None
+                wm_col = header.index("Weekly Max") + 1 if "Weekly Max" in header else None
+                note_col = header.index("Note") + 1 if "Note" in header else None
+                cat_col = header.index("Category") + 1 if "Category" in header else None
+
+                # Try find row by Item ID; if not present, append a new one using known columns
+                row = None
+                if id_col is not None:
+                    try:
+                        cell = self.storefront_ws.find(item_id)
+                        row = cell.row if cell else None
+                    except Exception:
+                        row = None
+                if row:
+                    # Update scalar cells we know about
+                    def upd(cidx, val):
+                        if cidx is None:
+                            return
+                        a1 = rowcol_to_a1(row, cidx)
+                        self.storefront_ws.update_acell(a1, val)
+                    upd(name_col, name)
+                    upd(price_col, int(price_cp))
+                    upd(wm_col, int(weekly_max))
+                    if note_col:
+                        upd(note_col, note)
+                    if cat_col:
+                        upd(cat_col, category)
+                else:
+                    values = []
+                    # Construct a row aligned to expected header order (fallback order)
+                    # Name | Price (cp) | Weekly Max | Stock | Note | Item ID | Category
+                    # We'll leave Stock blank (formulas may fill it)
+                    values_map = {
+                        "Name": name,
+                        "Price (cp)": int(price_cp),
+                        "Weekly Max": int(weekly_max),
+                        "Stock": "",
+                        "Note": note,
+                        "Item ID": item_id,
+                        "Category": category,
+                    }
+                    for col in header:
+                        values.append(values_map.get(col, ""))
+                    if not values:
+                        # If header unknown, append a minimal row
+                        values = [name, int(price_cp), int(weekly_max), "", note, item_id, category]
+                    self.storefront_ws.append_row(values)
+            except Exception:
+                # If Storefront layout is unexpected, do not break the flow.
+                pass
+
+    # ---------- Recipes sheet management ----------
+
+    def _ensure_recipes_ws(self):
+        if self.recipes_ws is not None:
+            return self.recipes_ws
+        try:
+            ws_name = os.getenv("RECIPES_SHEET", "Recipes")
+            self.recipes_ws = self.sh.add_worksheet(ws_name, rows=1000, cols=4)
+            self.recipes_ws.update("A1:D1", [["Item ID", "Reagent Name", "Reagent ID", "Qty"]])
+        except Exception:
+            self.recipes_ws = None
+        return self.recipes_ws
+
+    def find_inventory_item_id_by_name(self, name: str) -> str:
+        """Try to find an Item ID in Inventory by Name; return '' if not found."""
+        try:
+            rows = self.inventory_ws.get_all_records()
+            for r in rows:
+                if str(r.get("Name") or "").strip().lower() == str(name).strip().lower():
+                    return str(r.get("Item ID") or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    async def upsert_recipe(self, item_id: str, reagents: list[dict]) -> None:
+        """Replace any existing recipe rows for item_id with provided reagents.
+        Reagents items: {name: str, qty: int, item_id?: str}
+        """
+        async with self.lock:
+            ws = self._ensure_recipes_ws()
+            if ws is None:
+                return
+            try:
+                # Fetch all rows to find/delete existing entries for this item_id
+                records = ws.get_all_records()
+                # Rows start at 2 (after headers)
+                rows_to_delete = [idx for idx, r in enumerate(records, start=2) if str(r.get("Item ID")) == str(item_id)]
+                for idx in sorted(rows_to_delete, reverse=True):
+                    try:
+                        ws.delete_rows(idx)
+                    except Exception:
+                        pass
+                # Append new rows
+                rows = []
+                for rg in reagents:
+                    nm = str(rg.get("name") or "").strip()
+                    if not nm:
+                        continue
+                    q = int(rg.get("qty") or 0)
+                    rid = str(rg.get("item_id") or "").strip() or self.find_inventory_item_id_by_name(nm)
+                    rows.append([item_id, nm, rid, q])
+                if rows:
+                    ws.append_rows(rows)
+            except Exception:
+                pass
 
     async def restock_item(self, item_id_or_name: str, qty: int) -> int:
         """

@@ -8,7 +8,7 @@ from discord.ext import commands
 from typing import Optional
 from sheets.manager import SheetManager
 from utils.db import DB
-from utils.validation import normalize_character_name
+from utils.validation import normalize_character_name, parse_price_to_cp
 
 SHEET_NAME = os.getenv("GOOGLE_SHEET_NAME", "Stonewall_Commisary")
 SHOPKEEPER_ROLE_ID = int(os.getenv("SHOPKEEPER_ROLE_ID", "0"))
@@ -297,6 +297,82 @@ class ShopCog(commands.Cog):
         self.panels: dict[int, int] = {}  # user_id -> ephemeral panel message_id
         self.debug_mode: bool = str(os.getenv("DEBUG_MODE", "false")).lower() in ("1", "true", "yes", "on")
         self._home_view: Optional["ShopHomeView"] = None
+        # Background weekly scheduler
+        self._weekly_task: Optional[asyncio.Task] = None
+        try:
+            self._weekly_task = self.bot.loop.create_task(self._weekly_scheduler())
+        except Exception:
+            self._weekly_task = None
+
+    async def _weekly_scheduler(self):
+        await self.bot.wait_until_ready()
+        from datetime import timedelta as _td
+        while not self.bot.is_closed():
+            try:
+                weekday_str = await self.db.get_setting("weekly_reset_weekday")  # 0=Mon..6=Sun
+                time_str = await self.db.get_setting("weekly_reset_time")  # HH:MM UTC
+                if not weekday_str or not time_str:
+                    await asyncio.sleep(300)
+                    continue
+                try:
+                    target_wd = int(weekday_str)
+                except Exception:
+                    target_wd = 0
+                try:
+                    hh, mm = [int(x) for x in time_str.split(":", 1)]
+                except Exception:
+                    hh, mm = 2, 0
+                now = datetime.now(timezone.utc)
+                base = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                days_ahead = (target_wd - base.weekday()) % 7
+                if days_ahead == 0 and base <= now:
+                    days_ahead = 7
+                run_at = base + _td(days=days_ahead)
+                wait_s = max(5.0, (run_at - now).total_seconds())
+                await asyncio.sleep(wait_s)
+                await self._do_weekly_maintenance()
+            except Exception:
+                await asyncio.sleep(300)
+
+    async def _do_weekly_maintenance(self):
+        # 1) Sync Storefront to local DB
+        try:
+            rows = await asyncio.to_thread(self.sheet.get_storefront)
+            items = []
+            for r in rows:
+                name = r.get("name")
+                if not name:
+                    continue
+                items.append(
+                    {
+                        "item_id": r.get("item_id") or name,
+                        "name": name,
+                        "price_cp": int(r.get("price_cp") or 0),
+                        "weekly_max": int(r.get("weekly_max") or 0),
+                        "note": r.get("note", ""),
+                        "category": r.get("category", ""),
+                        "for_sale": 1,
+                    }
+                )
+            if items:
+                await self.db.upsert_items(items)
+        except Exception:
+            pass
+        # 2) Reset weekly counters timestamp
+        try:
+            now_ts = int(datetime.now(timezone.utc).timestamp())
+            await self.db.set_last_weekly_reset_ts(now_ts)
+        except Exception:
+            pass
+        # 3) Optional log
+        try:
+            log_channel_id = await self.db.get_setting_int("admin_log_channel_id")
+            if log_channel_id:
+                ch = self.bot.get_channel(log_channel_id)
+                if isinstance(ch, discord.TextChannel):
+                    await ch.send("Weekly maintenance: synced storefront and reset weekly counters.")
+        except Exception:
+            pass
 
     # ---------- helpers ----------
     def _format_line_items(self, lines: list[dict], include_ids: bool = False) -> str:
@@ -612,12 +688,12 @@ class ShopCog(commands.Cog):
                             return
                         max_qty = int(item.get("weekly_max") or 0)
                         if max_qty > 0:
-                            pending = await self.cog.db.user_item_pending_qty(
+                            consumed = await self.cog.db.user_item_consumed_qty(
                                 mi.user.id, item["item_id"]
                             )
-                            if pending + qty > max_qty:
+                            if consumed + qty > max_qty:
                                 await mi.followup.send(
-                                    f"Weekly limit for {item['name']} is {max_qty}. You have {pending} pending.",
+                                    f"Weekly limit for {item['name']} is {max_qty}. You have {consumed} this week (pending + fulfilled).",
                                     ephemeral=True,
                                 )
                                 embed2, view2 = await self.cog._render_panel(mi.user)
@@ -789,12 +865,13 @@ class ShopCog(commands.Cog):
                         item = await self.cog.db.get_item_by_id(line["item_id"])
                         max_qty = int(item.get("weekly_max") or 0) if item else 0
                         if max_qty > 0 and new_qty > 0:
-                            pending = await self.cog.db.user_item_pending_qty(mi.user.id, line["item_id"])
-                            current = int(line["qty"])
-                            projected = pending - current + new_qty
+                            consumed = await self.cog.db.user_item_consumed_qty(mi.user.id, line["item_id"])
+                            current = int(line["qty"])  # currently in cart for this line
+                            # consumed includes current pending; adjust like original logic
+                            projected = consumed - current + new_qty
                             if projected > max_qty:
                                 return await mi.followup.send(
-                                    f"Weekly limit for {line['name']} is {max_qty}. You have {pending} pending.",
+                                    f"Weekly limit for {line['name']} is {max_qty}. You have {consumed} this week (pending + fulfilled).",
                                     ephemeral=True,
                                 )
                         await self.cog.db.update_cart_qty(mi.user.id, line_id, new_qty)
@@ -1101,6 +1178,191 @@ class ShopCog(commands.Cog):
         await interaction.followup.send(
             f"{EMOJI_CHECK} Synced {n} item(s) from Sheets into the bot.", ephemeral=True
         )
+    @app_commands.command(name="shopkeeper_window", description="Open the Shopkeeper admin panel")
+    @is_shopkeeper()
+    async def shopkeeper_window(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        embed = discord.Embed(title="Shopkeeper Window", description="Admin controls for the guild shop.")
+        wd = await self.db.get_setting("weekly_reset_weekday")
+        tm = await self.db.get_setting("weekly_reset_time")
+        last = await self.db.get_last_weekly_reset_ts()
+        info = []
+        if wd and tm:
+            info.append(f"Scheduled weekly reset: weekday={wd} at {tm} UTC")
+        if last:
+            dt = datetime.fromtimestamp(int(last), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            info.append(f"Last weekly reset: {dt}")
+        if info:
+            embed.add_field(name="Weekly Maintenance", value="\n".join(info), inline=False)
+
+        view = discord.ui.View()
+        btn_add = discord.ui.Button(label="Add New Item", style=discord.ButtonStyle.primary)
+        btn_sync = discord.ui.Button(label="Sync Now", style=discord.ButtonStyle.secondary)
+        btn_sched = discord.ui.Button(label="Set Weekly Reset", style=discord.ButtonStyle.secondary)
+        btn_reset = discord.ui.Button(label="Reset Weekly Counters Now", style=discord.ButtonStyle.danger)
+
+        async def on_add(i: discord.Interaction):
+            class AddItemModal(discord.ui.Modal, title="Add New Item"):
+                def __init__(self, cog: "ShopCog"):
+                    super().__init__(timeout=300)
+                    self.cog = cog
+                    self.name = discord.ui.TextInput(label="Item Name", max_length=100)
+                    self.category = discord.ui.TextInput(label="Category", required=False, max_length=50)
+                    self.price = discord.ui.TextInput(label="Price (cp or g.s)", placeholder="1250 or 2.50", max_length=20)
+                    self.weekly = discord.ui.TextInput(label="Weekly Max (0=unlimited)", default="0", max_length=6)
+                    self.stock = discord.ui.TextInput(label="Initial Stock", default="0", max_length=6)
+                    self.for_sale = discord.ui.TextInput(label="For Sale? (yes/no)", default="yes", max_length=5)
+                    self.recipe = discord.ui.TextInput(label="Recipe (optional)", style=discord.TextStyle.paragraph, required=False, placeholder="name1:qty1, name2:qty2")
+                    for item in (self.name, self.category, self.price, self.weekly, self.stock, self.for_sale, self.recipe):
+                        self.add_item(item)
+                async def on_submit(self, mi: discord.Interaction):
+                    await mi.response.defer(ephemeral=True)
+                    name = str(self.name.value).strip()
+                    category = str(self.category.value or "").strip()
+                    price_cp = parse_price_to_cp(self.price.value, copper_per_gold=int(os.getenv("COPPER_PER_GOLD", "10000")))
+                    try:
+                        weekly_max = int(float(self.weekly.value))
+                    except Exception:
+                        weekly_max = 0
+                    try:
+                        stock = int(float(self.stock.value))
+                    except Exception:
+                        stock = 0
+                    for_sale = str(self.for_sale.value or "yes").strip().lower() in ("y", "yes", "true", "1")
+                    # Add to Inventory and get item_id
+                    try:
+                        item_id = await self.cog.sheet.add_inventory_item(
+                            name=name,
+                            category=category,
+                            price_cp=int(price_cp),
+                            weekly_max=int(weekly_max),
+                            stock=int(stock),
+                            note="",
+                            for_sale=bool(for_sale),
+                            recipe_id="",
+                        )
+                    except Exception as e:
+                        return await mi.followup.send(f"Failed to add to Inventory: {e}", ephemeral=True)
+                    # Try to ensure Storefront has it as well
+                    try:
+                        await self.cog.sheet.add_or_update_storefront_item(
+                            item_id=item_id,
+                            name=name,
+                            price_cp=int(price_cp),
+                            weekly_max=int(weekly_max),
+                            note="",
+                            category=category,
+                            for_sale=bool(for_sale),
+                        )
+                    except Exception:
+                        pass
+                    # Upsert locally
+                    await self.cog.db.upsert_items([
+                        {
+                            "item_id": item_id,
+                            "name": name,
+                            "price_cp": int(price_cp),
+                            "weekly_max": int(weekly_max),
+                            "note": "",
+                            "category": category,
+                            "for_sale": 1 if for_sale else 0,
+                        }
+                    ])
+                    # Recipe parse
+                    reagents = []
+                    txt = str(self.recipe.value or "").strip()
+                    if txt:
+                        try:
+                            parts = [p.strip() for p in txt.split(",") if p.strip()]
+                            for p in parts:
+                                if ":" in p:
+                                    nm, q = p.split(":", 1)
+                                elif "x" in p.lower():
+                                    nm, q = p.lower().split("x", 1)
+                                else:
+                                    nm, q = p, "1"
+                                try:
+                                    qty = int(float(q.strip()))
+                                except Exception:
+                                    qty = 1
+                                reagents.append({"name": nm.strip(), "qty": qty})
+                        except Exception:
+                            reagents = []
+                    if reagents:
+                        try:
+                            await self.cog.sheet.upsert_recipe(item_id, reagents)
+                        except Exception:
+                            pass
+                    await mi.followup.send(f"{EMOJI_CHECK} Added item '{name}' (ID: {item_id}).", ephemeral=True)
+            await i.response.send_modal(AddItemModal(self))
+
+        async def on_sync(i: discord.Interaction):
+            await i.response.defer(ephemeral=True)
+            try:
+                rows = await asyncio.to_thread(self.sheet.get_storefront)
+                items = []
+                for r in rows:
+                    if not r.get("name"):
+                        continue
+                    items.append(
+                        {
+                            "item_id": r.get("item_id") or r.get("name"),
+                            "name": r.get("name"),
+                            "price_cp": int(r.get("price_cp") or 0),
+                            "weekly_max": int(r.get("weekly_max") or 0),
+                            "note": r.get("note", ""),
+                            "category": r.get("category", ""),
+                            "for_sale": 1,
+                        }
+                    )
+                n = await self.db.upsert_items(items)
+                await i.followup.send(f"{EMOJI_CHECK} Synced {n} item(s) from Storefront.", ephemeral=True)
+            except Exception as e:
+                await i.followup.send(f"Sync failed: {e}", ephemeral=True)
+
+        async def on_sched(i: discord.Interaction):
+            class ScheduleModal(discord.ui.Modal, title="Set Weekly Reset Schedule"):
+                def __init__(self, cog: "ShopCog"):
+                    super().__init__(timeout=300)
+                    self.cog = cog
+                    self.weekday = discord.ui.TextInput(label="Weekday (0=Mon..6=Sun)", default="0", max_length=1)
+                    self.time = discord.ui.TextInput(label="Time UTC (HH:MM)", default="02:00", max_length=5)
+                    self.add_item(self.weekday)
+                    self.add_item(self.time)
+                async def on_submit(self, mi: discord.Interaction):
+                    await mi.response.defer(ephemeral=True)
+                    wd = str(self.weekday.value).strip()
+                    tm = str(self.time.value).strip()
+                    try:
+                        wdi = int(wd)
+                        if wdi < 0 or wdi > 6:
+                            raise ValueError
+                    except Exception:
+                        return await mi.followup.send("Invalid weekday. Use 0-6.", ephemeral=True)
+                    try:
+                        hh, mm = [int(x) for x in tm.split(":", 1)]
+                        if hh < 0 or hh > 23 or mm < 0 or mm > 59:
+                            raise ValueError
+                    except Exception:
+                        return await mi.followup.send("Invalid time. Use HH:MM 24h.", ephemeral=True)
+                    await self.cog.db.set_setting("weekly_reset_weekday", str(wdi))
+                    await self.cog.db.set_setting("weekly_reset_time", f"{hh:02d}:{mm:02d}")
+                    await mi.followup.send(f"{EMOJI_CHECK} Weekly reset set to weekday {wdi} at {hh:02d}:{mm:02d} UTC.", ephemeral=True)
+            await i.response.send_modal(ScheduleModal(self))
+
+        async def on_reset(i: discord.Interaction):
+            await i.response.defer(ephemeral=True)
+            now_ts = int(datetime.now(timezone.utc).timestamp())
+            await self.db.set_last_weekly_reset_ts(now_ts)
+            await i.followup.send(f"{EMOJI_CHECK} Weekly counters reset.", ephemeral=True)
+
+        btn_add.callback = on_add
+        btn_sync.callback = on_sync
+        btn_sched.callback = on_sched
+        btn_reset.callback = on_reset
+        for b in (btn_add, btn_sync, btn_sched, btn_reset):
+            view.add_item(b)
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
     @app_commands.command(
         name="shop_factoryreset",
         description="[DEBUG] Wipe local database (items, carts, orders, characters).",
