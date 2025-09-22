@@ -82,6 +82,14 @@ CREATE TABLE IF NOT EXISTS bot_settings (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- Weekly purchase totals (since last reset)
+CREATE TABLE IF NOT EXISTS weekly_totals (
+  user_id INTEGER NOT NULL,
+  item_id TEXT NOT NULL,
+  qty     INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(user_id, item_id)
+);
 """
 
 class DB:
@@ -578,6 +586,32 @@ class DB:
             conn.commit()
         await self._run(_update)
 
+    async def inc_weekly_totals_for_order(self, order_id: int) -> None:
+        """Increment weekly_totals per item for the given order's fulfilled lines."""
+        def _inc():
+            conn = self._connect()
+            # Get user_id for the order
+            cur = conn.execute("SELECT user_id FROM orders WHERE order_id=?", (order_id,))
+            row = cur.fetchone()
+            if not row:
+                return
+            user_id = int(row[0])
+            # Sum quantities per item in order_lines
+            cur2 = conn.execute(
+                "SELECT item_id, COALESCE(SUM(qty),0) AS total_qty FROM order_lines WHERE order_id=? GROUP BY item_id",
+                (order_id,),
+            )
+            updates = cur2.fetchall()
+            if not updates:
+                return
+            for item_id, total_qty in updates:
+                conn.execute(
+                    "INSERT INTO weekly_totals(user_id,item_id,qty) VALUES(?,?,?)\n                     ON CONFLICT(user_id,item_id) DO UPDATE SET qty = weekly_totals.qty + excluded.qty",
+                    (user_id, str(item_id), int(total_qty or 0)),
+                )
+            conn.commit()
+        await self._run(_inc)
+
     # ---------- simple settings (key/value) ----------
     async def set_setting(self, key: str, value: str) -> None:
         def _set():
@@ -603,6 +637,25 @@ class DB:
             return int(val)
         except Exception:
             return 0
+
+    # ---------- weekly totals ----------
+    async def clear_weekly_totals(self) -> None:
+        def _clear():
+            conn = self._connect()
+            conn.execute("DELETE FROM weekly_totals")
+            conn.commit()
+        await self._run(_clear)
+
+    async def get_weekly_total(self, user_id: int, item_id: str) -> int:
+        def _get():
+            conn = self._connect()
+            cur = conn.execute(
+                "SELECT qty FROM weekly_totals WHERE user_id=? AND item_id=?",
+                (user_id, item_id),
+            )
+            row = cur.fetchone()
+            return int(row[0]) if row else 0
+        return await self._run(_get)
 
     # Convenience wrappers for well-known settings
     async def set_orders_channel_id(self, channel_id: int) -> None:

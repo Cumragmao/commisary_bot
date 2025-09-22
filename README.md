@@ -34,11 +34,11 @@ Discord bot for an in-server shop with carts and orders, backed by SQLite and sy
 
 ## Commands
 - Static shop window: a pinned message in your chosen shop channel. Click "Open Shop" to get your personal, ephemeral shop panel.
-- `/shop`: Opens your personal, ephemeral shop panel (legacy; still available).
-- `/shopkeeper_setup_shop`: Selects the permanent shop channel and pins the static shop window there.
-- `/shopkeeper_set_orders_channel`: Selects the channel where order tickets are posted.
-- `/shopkeeper_sync_prices`: Pulls storefront data from Sheets into SQLite (names/prices/weeklies; no stock).
-- `/shop_factoryreset` (debug + shopkeeper only): Wipes local SQLite tables (items, carts, orders, characters).
+ - `/shopkeeper_setup_shop`: Selects the permanent shop channel and pins the static shop window there.
+  - `/shopkeeper_set_orders_channel`: Selects the channel where order tickets are posted.
+  - `/shopkeeper_sync_prices`: Pulls storefront data from Sheets into SQLite (names/prices/weeklies; no stock).
+  - `/shopkeeper_reset_week`: Clears local weekly totals and sets `Config.LastResetDate` in Sheets.
+  - `/shop_factoryreset` (debug + shopkeeper only): Wipes local SQLite tables (items, carts, orders, characters).
 
 Planned admin helpers (pending):
 - `/shopkeeper set_price`, optional `/shopkeeper push_prices`.
@@ -48,8 +48,8 @@ Planned admin helpers (pending):
 ## Data & Behavior
 - **SQLite**: `data/commisary.db` stores items, carts, and orders.
 - **WAL mode**: journal files are ignored by Git.
-- **Weekly caps**: enforced using the local DB; pending = cart + open orders.
-- **Orders**: one Discord message per order with Fulfill/Cancel buttons; actions log to Sheets and optionally decrement stock.
+- **Weekly caps**: enforced using the local DB; counts = fulfilled since last reset + cart + open orders. Reset via `/shopkeeper_reset_week`.
+- **Orders**: one Discord message per order with Fulfill/Cancel buttons; fulfilled lines log to Sheets and may decrement stock; cancelled orders are not logged to Sheets.
  - **Character required**: adding to cart and ordering require an active character. Use Manage Characters to add/select.
 - **Static Shop Window**: A pinned message in the configured shop channel with a persistent "Open Shop" button. Each user gets an isolated ephemeral UI; multiple users can interact simultaneously. The message persists across restarts (persistent views) and is recreated/pinned automatically if missing.
 - **Receipt Threads**: Receipt threads are created in the chosen shop channel so users can find their order receipts in one place.
@@ -75,3 +75,5 @@ Planned admin helpers (pending):
 - Pagination for long carts/character lists.
 - Observability channel + error reporting.
 - `/shopkeeper set_price` and `push_prices`.
+
+

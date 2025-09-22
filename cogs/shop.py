@@ -56,6 +56,11 @@ class TicketActions(discord.ui.View):
             assigned_to=str(i.user),
             decrement_stock=True,
         )
+        # Track fulfilled quantities for weekly caps
+        try:
+            await self.cog.db.inc_weekly_totals_for_order(order_id)
+        except Exception:
+            pass
         await self.cog.db.close_order(order_id, "fulfilled")
 
         # Edit the ticket embed and remove buttons so it can't be double-processed
@@ -634,9 +639,12 @@ class ShopCog(commands.Cog):
                             pending = await self.cog.db.user_item_pending_qty(
                                 mi.user.id, item["item_id"]
                             )
-                            if pending + qty > max_qty:
+                            weekly = await self.cog.db.get_weekly_total(
+                                mi.user.id, item["item_id"]
+                            )
+                            if weekly + pending + qty > max_qty:
                                 await mi.followup.send(
-                                    f"Weekly limit for {item['name']} is {max_qty}. You have {pending} pending.",
+                                    f"Weekly limit for {item['name']} is {max_qty}. You have {pending} pending and {weekly} fulfilled this week.",
                                     ephemeral=True,
                                 )
                                 embed2, view2 = await self.cog._render_panel(mi.user)
@@ -809,11 +817,12 @@ class ShopCog(commands.Cog):
                         max_qty = int(item.get("weekly_max") or 0) if item else 0
                         if max_qty > 0 and new_qty > 0:
                             pending = await self.cog.db.user_item_pending_qty(mi.user.id, line["item_id"])
+                            weekly = await self.cog.db.get_weekly_total(mi.user.id, line["item_id"])
                             current = int(line["qty"])
-                            projected = pending - current + new_qty
+                            projected = weekly + (pending - current + new_qty)
                             if projected > max_qty:
                                 return await mi.followup.send(
-                                    f"Weekly limit for {line['name']} is {max_qty}. You have {pending} pending.",
+                                    f"Weekly limit for {line['name']} is {max_qty}. You have {pending} pending and {weekly} fulfilled this week.",
                                     ephemeral=True,
                                 )
                         await self.cog.db.update_cart_qty(mi.user.id, line_id, new_qty)
@@ -1090,7 +1099,7 @@ class ShopCog(commands.Cog):
         await interaction.followup.send(f"Shop window initialized in {channel.mention} and pinned (if permitted).", ephemeral=True)
     @app_commands.command(
         name="shopkeeper_sync_prices",
-        description="Pull Inventory (For Sale=TRUE) from Sheets into the bot.",
+        description="Pull Storefront (For Sale=TRUE) from Sheets into the bot.",
     )
     @is_shopkeeper()
     async def shopkeeper_sync_prices(self, interaction: discord.Interaction):
@@ -1112,11 +1121,7 @@ class ShopCog(commands.Cog):
             )
         n = await self.db.upsert_items(items)
 
-        # Clean message without mojibake + early return to skip old text
-        await interaction.followup.send(
-            f"{EMOJI_CHECK} Synced {n} item(s) from Sheets into the bot.", ephemeral=True
-        )
-        return
+        # Clean message without mojibake
         await interaction.followup.send(
             f"{EMOJI_CHECK} Synced {n} item(s) from Sheets into the bot.", ephemeral=True
         )
@@ -1127,12 +1132,12 @@ class ShopCog(commands.Cog):
         try:
             # This is an async Sheets call; call it directly (not via to_thread)
             await self.sheet.set_last_reset_date_today()
+            # Reset local weekly totals so weekly caps start fresh
+            await self.db.clear_weekly_totals()
         except Exception as e:
-            return await interaction.followup.send(f"Failed to update reset date: {e}", ephemeral=True)
-        await interaction.followup.send(f"{EMOJI_CHECK} LastResetDate set to today.", ephemeral=True)
+            return await interaction.followup.send(f"Failed to reset week: {e}", ephemeral=True)
+        await interaction.followup.send(f"{EMOJI_CHECK} Weekly totals cleared and LastResetDate set to today.", ephemeral=True)
 
-    # Removed legacy admin commands: shopkeeper_restock, shopkeeper_add_item.
-    # Inventory management should be done via Google Sheets or new admin flows.
     @app_commands.command(
         name="shop_factoryreset",
         description="[DEBUG] Wipe local database (items, carts, orders, characters).",
@@ -1146,9 +1151,7 @@ class ShopCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         await self.db.factory_reset()
 
-        # Clean message without mojibake + early return to skip old text
-        await interaction.followup.send(f"{EMOJI_CHECK} Local database reset.", ephemeral=True)
-        return
+        # Clean message without mojibake
         await interaction.followup.send(f"{EMOJI_CHECK} Local database reset.", ephemeral=True)
 
 # ---------- extension entry point ----------

@@ -2,7 +2,7 @@
 import os
 import gspread
 import asyncio
-from datetime import date, datetime, timedelta
+from datetime import date
 from typing import List, Dict, Any
 from gspread.utils import rowcol_to_a1
 
@@ -12,10 +12,10 @@ class SheetManager:
     Google Sheets helper.
 
     Tabs expected (configurable via env):
-      - Inventory  (source of truth for storefront + stock updates)
-      - Requests_Log    (final log writes on fulfill/cancel)
+      - Storefront (source of truth for pricing + weekly caps)
+      - Inventory (optional; stock updates on fulfill)
+      - Requests_Log (append fulfilled lines only)
       - Config (Key/Value; CopperPerGold + LastResetDate)
-      - Recipes (for crafting planner)
     """
 
     def __init__(self, sheet_name: str, credentials_file: str | None = None):
@@ -24,18 +24,15 @@ class SheetManager:
         self.sh = self.gc.open(sheet_name)
 
         # Tab names (can be overridden with env)
+        storefront_name = os.getenv("STOREFRONT_SHEET", "Storefront")
         inventory_name = os.getenv("INVENTORY_SHEET", "Inventory")
         rl_name = os.getenv("REQUESTS_LOG_SHEET", "Requests_Log")
 
         # Worksheets
+        self.storefront_ws = self.sh.worksheet(storefront_name)
         self.inventory_ws = self.sh.worksheet(inventory_name)
         self.req_log_ws = self.sh.worksheet(rl_name)
         self.config_ws = self.sh.worksheet("Config")
-        try:
-            self.recipes_ws = self.sh.worksheet("Recipes")
-        except Exception:
-            # Optional; some sheets may not have it yet
-            self.recipes_ws = None
 
         # Concurrency guard for write ops
         self.lock = asyncio.Lock()
@@ -83,12 +80,12 @@ class SheetManager:
 
     def get_storefront(self) -> List[Dict[str, Any]]:
         """
-        New behavior: Read from the Inventory tab and filter rows with For Sale = TRUE.
-        Expected headers:
-          Item ID | Name | Category | For Sale | Price (cp) | Weekly Max | Current Stock | Preferred Stock | Restock Needed | Sold This Week
+        Read from the Storefront tab and filter rows with For Sale = TRUE.
+        Expected headers (min):
+          Item ID | Name | Category | For Sale | Price (cp) | Weekly Max
         Returns a normalized list suitable for DB sync.
         """
-        rows = self.inventory_ws.get_all_records()
+        rows = self.storefront_ws.get_all_records()
         out: List[Dict[str, Any]] = []
         def as_int(v, default=0):
             try:
@@ -120,40 +117,9 @@ class SheetManager:
             )
         return out
 
-    def get_user_item_qty_last_7d(self, discord_id: str, item_id: str) -> int:
-        """
-        Deprecated: previously aggregated across Requests_Active + Requests_Log.
-        In the new SQLite-driven flow, this limit check should be handled by the DB.
-        This method now looks only at Requests_Log to avoid using legacy sheets.
-        """
-        today = datetime.utcnow().date()
-        week_ago = today - timedelta(days=7)
-        total = 0
-        try:
-            for r in self.req_log_ws.get_all_records():
-                try:
-                    d = datetime.fromisoformat(str(r.get("Date")).strip()).date()
-                except Exception:
-                    continue
-                if d < week_ago:
-                    continue
-                if str(r.get("Discord ID")) != str(discord_id):
-                    continue
-                if str(r.get("Item ID")) != str(item_id):
-                    continue
-                try:
-                    total += int(r.get("Quantity", 0))
-                except Exception:
-                    pass
-        except Exception:
-            # If the sheet can't be read, return 0 to avoid blocking
-            return 0
-        return total
+    
 
-    # ---------------- Writes used by admin helpers (removed legacy) ----------------
-    # add_inventory_item / restock_item helpers manipulated the Inventory sheet directly.
-    # In the new workflow, add/restock should be managed via Google Sheets editing or
-    # via dedicated admin tooling that updates the DB and syncs outward when needed.
+    
 
     # ---------------- New flow: write on fulfill/cancel only ----------------
 
@@ -257,7 +223,7 @@ class SheetManager:
                         cell = self.inventory_ws.find(item_id)  # find by Item ID
                         header_inv = self.inventory_ws.row_values(1)
                         stock_col = header_inv.index("Current Stock") + 1
-                        a1 = gspread.utils.rowcol_to_a1(cell.row, stock_col)
+                        a1 = rowcol_to_a1(cell.row, stock_col)
                         try:
                             current = int(self.inventory_ws.acell(a1).value or 0)
                         except Exception:
@@ -296,58 +262,6 @@ class SheetManager:
         from datetime import date
         await self.set_config_value("LastResetDate", date.today().isoformat())
 
-    # ---------------- Recipes helpers ----------------
+    
 
-    async def write_recipes_for_item(self, item_id: str, recipes: list[dict]) -> int:
-        """
-        Append recipe rows to the Recipes sheet.
-        Supports two layouts:
-          1) Simple: Item ID | Reagent | Reagent Qty
-          2) Template: Potion Name | Material Name | Qty per Potion | Material Item ID | ...
-        Returns number of rows written. No-op if Recipes sheet is missing.
-        """
-        if not getattr(self, "recipes_ws", None) or not recipes:
-            return 0
-
-        # Probe header to choose layout
-        try:
-            header = [str(h).strip() for h in self.recipes_ws.row_values(1)]
-        except Exception:
-            header = []
-
-        simple_layout = header[:3] == ["Item ID", "Reagent", "Reagent Qty"]
-        template_layout = header[:3] == ["Potion Name", "Material Name", "Qty per Potion"]
-
-        rows = []
-        for r in recipes:
-            reagent = str(r.get("reagent") or "").strip()
-            qty = r.get("qty")
-            try:
-                qty = int(qty)
-            except Exception:
-                qty = 0
-            if not reagent or qty <= 0:
-                continue
-
-            if simple_layout or not header:
-                rows.append([item_id, reagent, qty])
-            elif template_layout:
-                # Fill the first columns the template expects; leave the rest blank
-                # Potion Name: use item_id as identifier (item name unavailable here)
-                # Material Name: reagent; Qty per Potion: qty; Material Item ID: blank
-                base = [item_id, reagent, qty, "", "", "", "", ""]
-                rows.append(base[: max(3, len(header))])
-            else:
-                # Fallback to a minimal 3-col write; the sheet can be adjusted later
-                rows.append([item_id, reagent, qty])
-
-        if not rows:
-            return 0
-        async with self.lock:
-            self.recipes_ws.append_rows(rows)
-        return len(rows)
-
-    # ---------------- Legacy Requests_Active helpers removed ----------------
-    # append_active_request / fulfill_all_by_ticket / cancel_all_by_ticket and
-    # related row-move helpers have been removed. The new flow writes directly
-    # to Requests_Log and uses SQLite to track open orders.
+    
