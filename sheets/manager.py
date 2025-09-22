@@ -12,11 +12,10 @@ class SheetManager:
     Google Sheets helper.
 
     Tabs expected (configurable via env):
-      - Storefront (read-only for sync)
-      - Inventory  (for stock updates on fulfill)
-      - Requests_Active (legacy helpers kept)
+      - Inventory  (source of truth for storefront + stock updates)
       - Requests_Log    (final log writes on fulfill/cancel)
-      - Config (Key/Value; CopperPerGold used for price formatting)
+      - Config (Key/Value; CopperPerGold + LastResetDate)
+      - Recipes (for crafting planner)
     """
 
     def __init__(self, sheet_name: str, credentials_file: str | None = None):
@@ -25,15 +24,18 @@ class SheetManager:
         self.sh = self.gc.open(sheet_name)
 
         # Tab names (can be overridden with env)
-        storefront_name = os.getenv("STOREFRONT_SHEET", "Storefront")
         inventory_name = os.getenv("INVENTORY_SHEET", "Inventory")
         rl_name = os.getenv("REQUESTS_LOG_SHEET", "Requests_Log")
 
         # Worksheets
-        self.storefront_ws = self.sh.worksheet(storefront_name)
         self.inventory_ws = self.sh.worksheet(inventory_name)
         self.req_log_ws = self.sh.worksheet(rl_name)
         self.config_ws = self.sh.worksheet("Config")
+        try:
+            self.recipes_ws = self.sh.worksheet("Recipes")
+        except Exception:
+            # Optional; some sheets may not have it yet
+            self.recipes_ws = None
 
         # Concurrency guard for write ops
         self.lock = asyncio.Lock()
@@ -81,50 +83,56 @@ class SheetManager:
 
     def get_storefront(self) -> List[Dict[str, Any]]:
         """
-        Read the Storefront tab into a normalized list.
-        Expected visible headers include at least:
-          Name | Price (cp) | Weekly Max | Stock | Note
-        Hidden (or right-hand) helper headers:
-          Item ID | Category
+        New behavior: Read from the Inventory tab and filter rows with For Sale = TRUE.
+        Expected headers:
+          Item ID | Name | Category | For Sale | Price (cp) | Weekly Max | Current Stock | Preferred Stock | Restock Needed | Sold This Week
+        Returns a normalized list suitable for DB sync.
         """
-        rows = self.storefront_ws.get_all_records()
+        rows = self.inventory_ws.get_all_records()
         out: List[Dict[str, Any]] = []
+        def as_int(v, default=0):
+            try:
+                return int(float(v))
+            except Exception:
+                return default
+        def as_bool(v) -> bool:
+            s = str(v).strip().lower()
+            return s in ("true", "1", "yes", "y", "t")
+
         for r in rows:
             name = str(r.get("Name") or "").strip()
             if not name:
                 continue
-            # Robust numeric casts
-            def as_int(v, default=0):
-                try:
-                    return int(float(v))
-                except Exception:
-                    return default
-
+            for_sale = as_bool(r.get("For Sale", False))
+            if not for_sale:
+                continue
             out.append(
                 {
                     "item_id": str(r.get("Item ID") or "").strip(),
                     "name": name,
                     "price_cp": as_int(r.get("Price (cp)")),
                     "weekly_max": as_int(r.get("Weekly Max")),
-                    "stock": as_int(r.get("Stock")),
+                    "stock": as_int(r.get("Current Stock")),
                     "note": str(r.get("Note") or "").strip(),
                     "category": str(r.get("Category") or "").strip(),
+                    "for_sale": 1,
                 }
             )
         return out
 
     def get_user_item_qty_last_7d(self, discord_id: str, item_id: str) -> int:
         """
-        Helper kept for legacy flows: sum quantity across Active+Log for the last 7 days.
-        (Not required in the new SQLite flow unless you want to hard-check via Sheets.)
+        Deprecated: previously aggregated across Requests_Active + Requests_Log.
+        In the new SQLite-driven flow, this limit check should be handled by the DB.
+        This method now looks only at Requests_Log to avoid using legacy sheets.
         """
         today = datetime.utcnow().date()
         week_ago = today - timedelta(days=7)
         total = 0
-        for ws in (self.req_active_ws, self.req_log_ws):
-            for r in ws.get_all_records():
+        try:
+            for r in self.req_log_ws.get_all_records():
                 try:
-                    d = datetime.fromisoformat(str(r.get("Date"))).date()
+                    d = datetime.fromisoformat(str(r.get("Date")).strip()).date()
                 except Exception:
                     continue
                 if d < week_ago:
@@ -137,74 +145,15 @@ class SheetManager:
                     total += int(r.get("Quantity", 0))
                 except Exception:
                     pass
+        except Exception:
+            # If the sheet can't be read, return 0 to avoid blocking
+            return 0
         return total
 
-    # ---------------- Writes used by admin helpers (optional) ----------------
-
-    async def add_inventory_item(
-        self,
-        name: str,
-        category: str,
-        price_cp: int,
-        weekly_max: int,
-        stock: int,
-        note: str,
-        for_sale: bool,
-        recipe_id: str = "",
-    ) -> str:
-        """
-        Legacy helper: append a new row to Inventory.
-        Not used in the new price-sync flow, but kept for convenience.
-        """
-        # Make a simple slug id (ensure unique by appending -NN if needed)
-        base = "".join(c if c.isalnum() else "-" for c in name.lower()).strip("-") or "item"
-        rows = self.inventory_ws.get_all_records()
-        existing = {str(r.get("Item ID") or "").strip() for r in rows}
-        candidate = base
-        n = 1
-        while candidate in existing:
-            candidate = f"{base}-{n:02d}"
-            n += 1
-
-        row = [
-            candidate,
-            name,
-            category,
-            bool(for_sale),
-            int(price_cp),
-            int(weekly_max),
-            int(stock),
-            note,
-            recipe_id,
-        ]
-        async with self.lock:
-            self.inventory_ws.append_row(row)
-        return candidate
-
-    async def restock_item(self, item_id_or_name: str, qty: int) -> int:
-        """
-        Increment Current Stock by qty for a given Item ID or Name.
-        Uses update_acell for scalar-safe write.
-        """
-        async with self.lock:
-            header = self.inventory_ws.row_values(1)
-            stock_col = header.index("Current Stock") + 1
-            try:
-                cell = self.inventory_ws.find(item_id_or_name)  # Item ID or Name
-            except Exception:
-                cell = None
-            if not cell:
-                raise ValueError("Item not found in Inventory")
-
-            a1 = rowcol_to_a1(cell.row, stock_col)
-            try:
-                current = int(self.inventory_ws.acell(a1).value or 0)
-            except Exception:
-                current = 0
-            new_val = max(0, current + int(qty))
-            # IMPORTANT: scalar write uses update_acell to avoid APIError "Invalid value at 'data.values'"
-            self.inventory_ws.update_acell(a1, new_val)
-            return new_val
+    # ---------------- Writes used by admin helpers (removed legacy) ----------------
+    # add_inventory_item / restock_item helpers manipulated the Inventory sheet directly.
+    # In the new workflow, add/restock should be managed via Google Sheets editing or
+    # via dedicated admin tooling that updates the DB and syncs outward when needed.
 
     # ---------------- New flow: write on fulfill/cancel only ----------------
 
@@ -224,6 +173,7 @@ class SheetManager:
         and optionally decrement Inventory.Current Stock. All operations are done
         under a single async lock.
         Each line dict is expected to contain: item_id, name, qty, price_cp.
+        The Requests_Log layout is detected from its header so columns align.
         """
         # Do not log cancelled tickets at all per requirements
         try:
@@ -232,6 +182,31 @@ class SheetManager:
         except Exception:
             pass
         async with self.lock:
+            # Capture header and build a name->index map once
+            try:
+                header = [str(h).strip() for h in self.req_log_ws.row_values(1)]
+            except Exception:
+                header = []
+            name_aliases = {
+                # Buyer identity columns
+                "Buyer Discord ID": "Discord ID",
+                "Discord ID": "Discord ID",
+                "Buyer Name": "Discord Name",
+                "Discord Name": "Discord Name",
+                # Item name column
+                "Item Name": "Item Name",
+                "Name": "Item Name",
+                # Staff identity
+                "Fulfilled By": "Fulfilled By",
+                "Assigned To": "Fulfilled By",
+            }
+
+            def norm_col(col: str) -> str:
+                col = str(col).strip()
+                return name_aliases.get(col, col)
+
+            normalized_header = [norm_col(h) for h in header]
+
             for ln in lines:
                 name = str(ln.get("name") or "")
                 item_id = str(ln.get("item_id") or "")
@@ -239,30 +214,49 @@ class SheetManager:
                 price_cp = int(ln.get("price_cp") or 0)
                 total_cp = qty * price_cp
 
-                # 1) Append a log row
-                self.req_log_ws.append_row(
-                    [
-                        date.today().isoformat(),  # Date
-                        str(discord_id),  # Discord ID
-                        str(discord_name),  # Discord Name
-                        item_id,  # Item ID
-                        name,  # Name
-                        qty,  # Quantity
-                        price_cp,  # Price (cp)
-                        total_cp,  # Total (cp)
-                        "",  # Purpose (left blank here)
-                        str(ticket_id),  # Ticket ID (order message id)
-                        status,  # Status
-                        assigned_to,  # Assigned To
+                # Build a row dict keyed by normalized column names
+                row_map = {
+                    "Date": date.today().isoformat(),
+                    "Discord ID": str(discord_id),
+                    "Discord Name": str(discord_name or ""),
+                    "Item ID": item_id,
+                    "Item Name": name,
+                    "Quantity": qty,
+                    "Price (cp)": price_cp,
+                    "Total (cp)": total_cp,
+                    "Ticket ID": str(ticket_id),
+                    "Status": status,
+                    "Fulfilled By": assigned_to,
+                }
+
+                if normalized_header:
+                    # Emit values in the sheet's header order, filling blanks for unknowns
+                    row_vals = [row_map.get(col, "") for col in normalized_header]
+                else:
+                    # Fallback to a sensible default order if header can't be read
+                    row_vals = [
+                        row_map["Date"],
+                        row_map["Discord ID"],
+                        row_map["Discord Name"],
+                        row_map["Item ID"],
+                        row_map["Item Name"],
+                        row_map["Quantity"],
+                        row_map["Price (cp)"],
+                        row_map["Total (cp)"],
+                        row_map["Ticket ID"],
+                        row_map["Status"],
+                        row_map["Fulfilled By"],
                     ]
-                )
+
+                # 1) Append a log row
+                self.req_log_ws.append_row(row_vals)
 
                 # 2) Update stock if requested
                 if decrement_stock and item_id:
                     try:
                         cell = self.inventory_ws.find(item_id)  # find by Item ID
-                        header = self.inventory_ws.row_values(1)
-                        stock_col = header.index("Current Stock") + 1
+                        header_inv = self.inventory_ws.row_values(1)
+                        stock_col = header_inv.index("Current Stock") + 1
                         a1 = gspread.utils.rowcol_to_a1(cell.row, stock_col)
                         try:
                             current = int(self.inventory_ws.acell(a1).value or 0)
@@ -275,109 +269,85 @@ class SheetManager:
                         # If an item isn't found or update fails, continue processing other lines.
                         pass
 
-    # ---------------- Legacy helpers kept (not used in new SQLite flow) ----------------
+    # ---------------- Config helpers ----------------
 
-    async def append_active_request(
-        self, discord_id, discord_name, item, qty, purpose, ticket_id
-    ):
-        """
-        Legacy helper to append to Requests_Active; not used in the new design.
-        Kept for compatibility with earlier cogs.
-        """
-        total = int(item.get("price_cp", 0)) * int(qty)
-        row = [
-            date.today().isoformat(),  # Date
-            str(discord_id),  # Discord ID
-            str(discord_name),  # Discord Name
-            item.get("item_id", ""),  # Item ID
-            item.get("name", ""),  # Name
-            int(qty),  # Quantity
-            int(item.get("price_cp", 0)),  # Price (cp)
-            total,  # Total (cp)
-            purpose or "",  # Purpose
-            str(ticket_id),  # Ticket ID
-            "Active",  # Status
-            "",  # Assigned To
-        ]
+    async def set_config_value(self, key: str, value: str) -> None:
         async with self.lock:
-            self.req_active_ws.append_row(row)
-
-    async def fulfill_all_by_ticket(self, ticket_id: str, assigned_to: str) -> int:
-        """
-        Legacy helper: move all Active rows with Ticket ID -> Log with Status=Fulfilled
-        AND decrement stock per line. Kept for compatibility.
-        """
-        records = self.req_active_ws.get_all_records()
-        # row indices in sheet start at 2 (after headers)
-        targets = [
-            idx
-            for idx, r in enumerate(records, start=2)
-            if str(r.get("Ticket ID")) == str(ticket_id)
-            and str(r.get("Status")).lower() == "active"
-        ]
-        count = 0
-        for row_index in sorted(targets, reverse=True):
-            await self._fulfill_row_index(row_index, assigned_to)
-            count += 1
-        return count
-
-    async def cancel_all_by_ticket(self, ticket_id: str, assigned_to: str) -> int:
-        """
-        Legacy helper: move all Active rows with Ticket ID -> Log with Status=Cancelled (no stock change).
-        """
-        records = self.req_active_ws.get_all_records()
-        targets = [
-            idx
-            for idx, r in enumerate(records, start=2)
-            if str(r.get("Ticket ID")) == str(ticket_id)
-            and str(r.get("Status")).lower() == "active"
-        ]
-        count = 0
-        for row_index in sorted(targets, reverse=True):
-            await self._move_row_to_log(row_index, "Cancelled", assigned_to)
-            count += 1
-        return count
-
-    async def _fulfill_row_index(self, active_row_index: int, assigned_to: str) -> None:
-        """Move a single Active row to Log as Fulfilled and decrement stock."""
-        async with self.lock:
-            row_vals = self.req_active_ws.row_values(active_row_index)
-            # Ensure columns exist
-            while len(row_vals) < 12:
-                row_vals.append("")
-            row_vals[10] = "Fulfilled"
-            row_vals[11] = assigned_to
-            self.req_log_ws.append_row(row_vals)
-            self.req_active_ws.delete_rows(active_row_index)
-
-            # Decrement stock by Quantity for Item ID
-            item_id = row_vals[3]
             try:
-                qty = int(row_vals[5])
+                # Expect two-column Key/Value layout
+                header = self.config_ws.row_values(1)
+                key_col = 1
+                val_col = 2 if len(header) < 2 else 2
+                cell = self.config_ws.find(key)
+                if cell is None:
+                    # Append new row
+                    self.config_ws.append_row([key, value])
+                else:
+                    a1 = rowcol_to_a1(cell.row, val_col)
+                    self.config_ws.update_acell(a1, value)
             except Exception:
-                qty = 0
-            if item_id and qty:
+                # Fallback: append if any error
                 try:
-                    header = self.inventory_ws.row_values(1)
-                    stock_col = header.index("Current Stock") + 1
-                    cell = self.inventory_ws.find(item_id)
-                    if cell:
-                        a1 = rowcol_to_a1(cell.row, stock_col)
-                        try:
-                            current = int(self.inventory_ws.acell(a1).value or 0)
-                        except Exception:
-                            current = 0
-                        self.inventory_ws.update_acell(a1, max(0, current - qty))
+                    self.config_ws.append_row([key, value])
                 except Exception:
                     pass
 
-    async def _move_row_to_log(self, active_row_index: int, new_status: str, assigned_to: str) -> None:
-        """Move a single Active row to Log with the provided status string."""
+    async def set_last_reset_date_today(self) -> None:
+        from datetime import date
+        await self.set_config_value("LastResetDate", date.today().isoformat())
+
+    # ---------------- Recipes helpers ----------------
+
+    async def write_recipes_for_item(self, item_id: str, recipes: list[dict]) -> int:
+        """
+        Append recipe rows to the Recipes sheet.
+        Supports two layouts:
+          1) Simple: Item ID | Reagent | Reagent Qty
+          2) Template: Potion Name | Material Name | Qty per Potion | Material Item ID | ...
+        Returns number of rows written. No-op if Recipes sheet is missing.
+        """
+        if not getattr(self, "recipes_ws", None) or not recipes:
+            return 0
+
+        # Probe header to choose layout
+        try:
+            header = [str(h).strip() for h in self.recipes_ws.row_values(1)]
+        except Exception:
+            header = []
+
+        simple_layout = header[:3] == ["Item ID", "Reagent", "Reagent Qty"]
+        template_layout = header[:3] == ["Potion Name", "Material Name", "Qty per Potion"]
+
+        rows = []
+        for r in recipes:
+            reagent = str(r.get("reagent") or "").strip()
+            qty = r.get("qty")
+            try:
+                qty = int(qty)
+            except Exception:
+                qty = 0
+            if not reagent or qty <= 0:
+                continue
+
+            if simple_layout or not header:
+                rows.append([item_id, reagent, qty])
+            elif template_layout:
+                # Fill the first columns the template expects; leave the rest blank
+                # Potion Name: use item_id as identifier (item name unavailable here)
+                # Material Name: reagent; Qty per Potion: qty; Material Item ID: blank
+                base = [item_id, reagent, qty, "", "", "", "", ""]
+                rows.append(base[: max(3, len(header))])
+            else:
+                # Fallback to a minimal 3-col write; the sheet can be adjusted later
+                rows.append([item_id, reagent, qty])
+
+        if not rows:
+            return 0
         async with self.lock:
-            row_vals = self.req_active_ws.row_values(active_row_index)
-            while len(row_vals) < 12:
-                row_vals.append("")
-            row_vals[10] = new_status
-            row_vals[11] = assigned_to
-            self.req_log_ws.append_row(row_vals)
-            self.req_active_ws.delete_rows(active_row_index)
+            self.recipes_ws.append_rows(rows)
+        return len(rows)
+
+    # ---------------- Legacy Requests_Active helpers removed ----------------
+    # append_active_request / fulfill_all_by_ticket / cancel_all_by_ticket and
+    # related row-move helpers have been removed. The new flow writes directly
+    # to Requests_Log and uses SQLite to track open orders.

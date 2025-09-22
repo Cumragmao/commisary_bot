@@ -45,10 +45,12 @@ class TicketActions(discord.ui.View):
             return await i.followup.send("Order not found.", ephemeral=True)
         order_id = int(order["order_id"])
         lines = await self.cog.db.get_lines(order_id)
+        # Resolve a readable Discord name for the buyer
+        buyer_name = await self.cog._resolve_user_name(i.guild, int(order["user_id"]))
         await self.cog.sheet.log_lines_to_requests(
             lines=lines,
             discord_id=int(order["user_id"]),
-            discord_name=str(i.guild.get_member(int(order["user_id"])) or order["user_id"]),
+            discord_name=buyer_name,
             ticket_id=i.message.id,
             status="Fulfilled",
             assigned_to=str(i.user),
@@ -299,6 +301,23 @@ class ShopCog(commands.Cog):
         self._home_view: Optional["ShopHomeView"] = None
 
     # ---------- helpers ----------
+    async def _resolve_user_name(self, guild: Optional[discord.Guild], user_id: int) -> str:
+        """Resolve a human-readable Discord display name for a user id.
+        Falls back to empty string if it cannot be resolved."""
+        try:
+            if not guild:
+                return ""
+            m = guild.get_member(user_id)
+            if m is None:
+                try:
+                    m = await guild.fetch_member(user_id)
+                except Exception:
+                    m = None
+            if m is not None:
+                return getattr(m, "display_name", None) or getattr(m, "name", None) or str(m)
+        except Exception:
+            pass
+        return ""
     def _format_line_items(self, lines: list[dict], include_ids: bool = False) -> str:
         """Format cart/order lines into a bullet list.
         - include_ids: prefix each with [id] when available.
@@ -342,7 +361,7 @@ class ShopCog(commands.Cog):
                         "weekly_max": int(r.get("weekly_max") or 0),
                         "note": r.get("note", ""),
                         "category": r.get("category", ""),
-                        "for_sale": 1,
+                        "for_sale": 1 if r.get("for_sale", True) else 0,
                     }
                 )
             n = await self.db.upsert_items(items)
@@ -1071,7 +1090,7 @@ class ShopCog(commands.Cog):
         await interaction.followup.send(f"Shop window initialized in {channel.mention} and pinned (if permitted).", ephemeral=True)
     @app_commands.command(
         name="shopkeeper_sync_prices",
-        description="Pull the current Storefront from Sheets into the bot (names/prices/weeklies; no stock).",
+        description="Pull Inventory (For Sale=TRUE) from Sheets into the bot.",
     )
     @is_shopkeeper()
     async def shopkeeper_sync_prices(self, interaction: discord.Interaction):
@@ -1088,7 +1107,7 @@ class ShopCog(commands.Cog):
                     "weekly_max": int(r.get("weekly_max") or 0),
                     "note": r.get("note", ""),
                     "category": r.get("category", ""),
-                    "for_sale": 1,
+                    "for_sale": 1 if r.get("for_sale", True) else 0,
                 }
             )
         n = await self.db.upsert_items(items)
@@ -1101,6 +1120,19 @@ class ShopCog(commands.Cog):
         await interaction.followup.send(
             f"{EMOJI_CHECK} Synced {n} item(s) from Sheets into the bot.", ephemeral=True
         )
+    @app_commands.command(name="shopkeeper_reset_week", description="Set Config.LastResetDate to today")
+    @is_shopkeeper()
+    async def shopkeeper_reset_week(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            # This is an async Sheets call; call it directly (not via to_thread)
+            await self.sheet.set_last_reset_date_today()
+        except Exception as e:
+            return await interaction.followup.send(f"Failed to update reset date: {e}", ephemeral=True)
+        await interaction.followup.send(f"{EMOJI_CHECK} LastResetDate set to today.", ephemeral=True)
+
+    # Removed legacy admin commands: shopkeeper_restock, shopkeeper_add_item.
+    # Inventory management should be done via Google Sheets or new admin flows.
     @app_commands.command(
         name="shop_factoryreset",
         description="[DEBUG] Wipe local database (items, carts, orders, characters).",
