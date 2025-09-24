@@ -181,8 +181,10 @@ class SheetManager:
                 total_cp = qty * price_cp
 
                 # Build a row dict keyed by normalized column names
+                # Ensure Date has no leading apostrophe that Sheets would show literally
+                safe_date = str(date.today().isoformat()).lstrip("'")
                 row_map = {
-                    "Date": date.today().isoformat(),
+                    "Date": safe_date,
                     "Discord ID": str(discord_id),
                     "Discord Name": str(discord_name or ""),
                     "Item ID": item_id,
@@ -214,8 +216,70 @@ class SheetManager:
                         row_map["Fulfilled By"],
                     ]
 
-                # 1) Append a log row
-                self.req_log_ws.append_row(row_vals)
+                # 1) Append a log row (RAW to avoid coercion of large IDs, etc.)
+                #    Then overwrite Date cell with a real date via USER_ENTERED formula.
+                resp = None
+                try:
+                    resp = self.req_log_ws.append_row(
+                        row_vals,
+                        value_input_option="RAW",
+                        include_values_in_response=True,
+                    )
+                except TypeError:
+                    # Older gspread may not support include_values_in_response
+                    resp = self.req_log_ws.append_row(row_vals, value_input_option="RAW")
+
+                # Determine appended row index
+                appended_row_idx = None
+                try:
+                    rng = None
+                    if isinstance(resp, dict):
+                        rng = (
+                            resp.get("updates", {}).get("updatedRange")
+                            or resp.get("tableRange")
+                        )
+                    if isinstance(rng, str):
+                        # Example: 'Requests_Log!A2:K2' -> row 2
+                        part = rng.split("!")[-1]
+                        start = part.split(":")[0]
+                        digits = "".join(ch for ch in start if ch.isdigit())
+                        if digits:
+                            appended_row_idx = int(digits)
+                except Exception:
+                    appended_row_idx = None
+                if appended_row_idx is None:
+                    # Fallback: count non-empty values in first column
+                    try:
+                        appended_row_idx = len(self.req_log_ws.col_values(1))
+                    except Exception:
+                        appended_row_idx = None
+
+                # Compute Date column index from header (defaults to first column)
+                try:
+                    date_col_idx = (
+                        normalized_header.index("Date") + 1 if normalized_header else 1
+                    )
+                except ValueError:
+                    date_col_idx = 1
+
+                # Overwrite the Date cell with a true date using a formula
+                if appended_row_idx:
+                    a1_date = rowcol_to_a1(appended_row_idx, date_col_idx)
+                    d = date.today()
+                    date_formula = f"=DATE({d.year},{d.month},{d.day})"
+                    try:
+                        # Explicit USER_ENTERED so formula is evaluated
+                        self.req_log_ws.update(
+                            a1_date,
+                            [[date_formula]],
+                            value_input_option="USER_ENTERED",
+                        )
+                    except Exception:
+                        # Fallback to update_acell; some versions auto-evaluate formulas
+                        try:
+                            self.req_log_ws.update_acell(a1_date, date_formula)
+                        except Exception:
+                            pass
 
                 # 2) Update stock if requested
                 if decrement_stock and item_id:

@@ -18,7 +18,7 @@ ORDERS_CHANNEL_ID_ENV = int(os.getenv("ORDERS_CHANNEL_ID", "0"))
 MAX_OPTIONS = 25  # Discord max options per select
 EMOJI_CART = "\U0001F6D2"  # ??
 EMOJI_CANCEL = "\U0001F6D1"  # ??
-EMOJI_CHECK = "\u2705"  # ?
+EMOJI_CHECK = "\u2705"  # ?z
 
 def is_shopkeeper():
     async def predicate(interaction: discord.Interaction) -> bool:
