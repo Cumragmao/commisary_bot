@@ -8,18 +8,14 @@ Discord bot for an in-server shop with carts and orders, backed by SQLite and sy
 - Share your Google Sheet with that service account email.
 - Install deps: `pip install -r requirements.txt`
 - Run the bot: `python bot.py`
-- As a Shopkeeper, run `/shopkeeper_setup_shop` to pick the permanent shop channel (pins the static shop window).
-- As a Shopkeeper, run `/shopkeeper_set_orders_channel` to pick the channel where order tickets post.
+- Open `/shop_admin` (requires an admin role or Manage Server) to choose the shop window channel, orders channel, and which roles count as shopkeepers or admins.
 
 ## Environment Variables (`.env`)
 - `DISCORD_TOKEN`: Bot token from Discord Developer Portal.
-- `GUILD_ID`: Optional. If set, syncs slash commands to this guild instantly.
-- `ORDERS_CHANNEL_ID`: Optional fallback orders channel (use `/shopkeeper_set_orders_channel` instead).
-- `SHOPKEEPER_ROLE_ID`: Role ID allowed to fulfill/cancel orders and sync prices.
 - `GOOGLE_SHEET_NAME`: Sheet to open (default `Stonewall_Commisary`).
+- `INVENTORY_SHEET`: Optional worksheet for stock updates (default `Inventory`); leave blank to reuse the storefront tab.
 - `GOOGLE_CREDENTIALS_FILE`: Path to service account JSON (default `credentials.json`).
 - `DB_PATH`: SQLite database path (default `data/commisary.db`).
-- `DEBUG_MODE`: If `true`, enables debug-only commands like `/shop_factoryreset`.
 - `COPPER_PER_GOLD`: Optional override for price formatting (default `10000`).
 
 ## Google Sheets Setup
@@ -32,11 +28,12 @@ Discord bot for an in-server shop with carts and orders, backed by SQLite and sy
    - `Requests_Log` (append fulfilled lines)
    - `Config` (Key/Value, e.g., `CopperPerGold`)
 
-## Commands
-- Static shop window: a pinned message in your chosen shop channel. Click "Open Shop" to get your personal, ephemeral shop panel.
- - `/shopkeeper_setup_shop`: Selects the permanent shop channel and pins the static shop window there.
-  - `/shopkeeper_set_orders_channel`: Selects the channel where order tickets are posted.
-  - `/shopkeeper_sync_prices`: Pulls storefront data from Sheets into SQLite (names/prices/weeklies; no stock).
-  - `/shopkeeper_reset_week`: Clears local weekly totals and sets `Config.LastResetDate` in Sheets.
-  - `/shop_factoryreset` (debug + shopkeeper only): Wipes local SQLite tables (items, carts, orders, characters).
+## Admin Controls
+- `/shop_admin` opens an admin panel with two sections:
+  - **Setup** lets you pick the shop window channel (pinned home message), the orders/tickets channel, and assign shopkeeper/admin roles.
+  - **Configure Database** manages weekly reset scheduling, manual resets, syncing storefront items from Sheets, and factory reset (with confirmation).
 
+## Shop Experience
+- The bot maintains a pinned "Open Shop" message in the configured channel.
+- Players click the button to open their personal shop panel, build carts, and submit orders.
+- Shopkeepers fulfill or cancel tickets directly from the orders channel using the built-in buttons.

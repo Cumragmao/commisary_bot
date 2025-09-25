@@ -1,15 +1,14 @@
 import os
 import discord
 from discord.ext import commands
-from dotenv import load_dotenv 
+from dotenv import load_dotenv
 
 # Force UTF-8 mode to avoid mojibake on Windows
-os.environ.setdefault("PYTHONUTF8", "1")
+os.environ.setdefault('PYTHONUTF8', '1')
 
 load_dotenv()
 
 TOKEN = os.getenv('DISCORD_TOKEN')
-GUILD_ID = int(os.getenv('GUILD_ID', '0'))
 
 intents = discord.Intents.default()
 # Needed for prefix commands (e.g., '!') to work in v2
@@ -29,25 +28,11 @@ async def setup_extensions():
 @bot.event
 async def setup_hook():
     await setup_extensions()
-    if GUILD_ID:
-        guild = discord.Object(id=GUILD_ID)
-        # 1) Copy extension-defined global commands into the guild for instant availability
-        try:
-            bot.tree.copy_global_to(guild=guild)
-        except Exception:
-            pass
-        # 2) Sync the guild so commands appear immediately
-        await bot.tree.sync(guild=guild)
-        # 3) Remove globals (to prevent duplicate entries) and sync globally to propagate deletion
-        try:
-            bot.tree.clear_commands(guild=None)
-            await bot.tree.sync()
-        except Exception:
-            pass
-        print(f'Slash commands synced to guild {GUILD_ID} (globals cleared).')
-    else:
+    try:
         await bot.tree.sync()
-        print('Slash commands synced globally (may take up to an hour to appear).')
+        print('Slash commands synced globally.')
+    except Exception as exc:
+        print(f'Failed to sync commands: {exc}')
 
 
 def main():

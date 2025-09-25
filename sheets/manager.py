@@ -1,6 +1,7 @@
 # sheets/manager.py
 import os
 import gspread
+from gspread.exceptions import WorksheetNotFound
 import asyncio
 from datetime import date
 from typing import List, Dict, Any
@@ -25,12 +26,19 @@ class SheetManager:
 
         # Tab names (can be overridden with env)
         storefront_name = os.getenv("STOREFRONT_SHEET", "Storefront")
-        inventory_name = os.getenv("INVENTORY_SHEET", "Inventory")
+        inventory_name = (os.getenv("INVENTORY_SHEET", "Inventory") or "").strip()
         rl_name = os.getenv("REQUESTS_LOG_SHEET", "Requests_Log")
 
         # Worksheets
         self.storefront_ws = self.sh.worksheet(storefront_name)
-        self.inventory_ws = self.sh.worksheet(inventory_name)
+        self.inventory_ws = None
+        if inventory_name:
+            try:
+                self.inventory_ws = self.sh.worksheet(inventory_name)
+            except WorksheetNotFound:
+                print(f"[sheets] Inventory worksheet '{inventory_name}' not found; stock updates will use Storefront.")
+            except Exception as exc:
+                print(f"[sheets] Failed to load inventory worksheet '{inventory_name}': {exc}")
         self.req_log_ws = self.sh.worksheet(rl_name)
         self.config_ws = self.sh.worksheet("Config")
 
@@ -283,18 +291,24 @@ class SheetManager:
 
                 # 2) Update stock if requested
                 if decrement_stock and item_id:
+                    target_ws = self.inventory_ws or self.storefront_ws
+                    if target_ws is None:
+                        continue
                     try:
-                        cell = self.inventory_ws.find(item_id)  # find by Item ID
-                        header_inv = self.inventory_ws.row_values(1)
+                        cell = target_ws.find(item_id)  # find by Item ID
+                        header_inv = target_ws.row_values(1)
                         stock_col = header_inv.index("Current Stock") + 1
                         a1 = rowcol_to_a1(cell.row, stock_col)
                         try:
-                            current = int(self.inventory_ws.acell(a1).value or 0)
+                            current = int(target_ws.acell(a1).value or 0)
                         except Exception:
                             current = 0
                         new_val = max(0, current - qty)
                         # IMPORTANT: scalar-safe write
-                        self.inventory_ws.update_acell(a1, new_val)
+                        target_ws.update_acell(a1, new_val)
+                    except ValueError:
+                        # Header missing Current Stock column
+                        pass
                     except Exception:
                         # If an item isn't found or update fails, continue processing other lines.
                         pass

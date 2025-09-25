@@ -1,6 +1,7 @@
 # utils/db.py
 import os
 import sqlite3
+import json
 import asyncio
 from pathlib import Path
 from typing import Iterable, Optional, Dict, Any, List
@@ -91,6 +92,45 @@ CREATE TABLE IF NOT EXISTS weekly_totals (
   PRIMARY KEY(user_id, item_id)
 );
 """
+
+def _normalize_int_list(values: Iterable[Any]) -> list[int]:
+    seen: set[int] = set()
+    normalized: list[int] = []
+    for value in values:
+        try:
+            val = int(value)
+        except Exception:
+            continue
+        if val <= 0 or val in seen:
+            continue
+        seen.add(val)
+        normalized.append(val)
+    return normalized
+
+
+def _parse_int_list(raw: str) -> list[int]:
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except Exception:
+        data = None
+    if isinstance(data, list):
+        candidates = data
+    else:
+        candidates = [part.strip() for part in str(raw).split(',')]
+    seen: set[int] = set()
+    result: list[int] = []
+    for candidate in candidates:
+        try:
+            val = int(candidate)
+        except Exception:
+            continue
+        if val <= 0 or val in seen:
+            continue
+        seen.add(val)
+        result.append(val)
+    return result
 
 class DB:
     def __init__(self, path: str = "data/commisary.db"):
@@ -637,6 +677,75 @@ class DB:
             return int(val)
         except Exception:
             return 0
+
+    async def delete_setting(self, key: str) -> None:
+        def _delete():
+            conn = self._connect()
+            conn.execute("DELETE FROM bot_settings WHERE key=?", (key,))
+            conn.commit()
+        await self._run(_delete)
+
+    async def set_shopkeeper_role_ids(self, role_ids: Iterable[int]) -> None:
+        ids = _normalize_int_list(role_ids)
+        if ids:
+            await self.set_setting("shopkeeper_role_ids", json.dumps(ids))
+        else:
+            await self.delete_setting("shopkeeper_role_ids")
+
+    async def get_shopkeeper_role_ids(self) -> list[int]:
+        raw = await self.get_setting("shopkeeper_role_ids")
+        return _parse_int_list(raw)
+
+    async def set_admin_role_ids(self, role_ids: Iterable[int]) -> None:
+        ids = _normalize_int_list(role_ids)
+        if ids:
+            await self.set_setting("admin_role_ids", json.dumps(ids))
+        else:
+            await self.delete_setting("admin_role_ids")
+
+    async def get_admin_role_ids(self) -> list[int]:
+        raw = await self.get_setting("admin_role_ids")
+        return _parse_int_list(raw)
+
+    async def set_weekly_reset_schedule(self, weekday: int, hour: int, minute: int) -> None:
+        payload = {
+            "weekday": max(0, min(6, int(weekday))),
+            "hour": max(0, min(23, int(hour))),
+            "minute": max(0, min(59, int(minute))),
+        }
+        await self.set_setting("weekly_reset_schedule", json.dumps(payload))
+
+    async def clear_weekly_reset_schedule(self) -> None:
+        await self.delete_setting("weekly_reset_schedule")
+        await self.delete_setting("weekly_reset_next")
+
+    async def get_weekly_reset_schedule(self) -> dict[str, int] | None:
+        raw = await self.get_setting("weekly_reset_schedule")
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return None
+        try:
+            weekday = int(data.get("weekday"))
+            hour = int(data.get("hour"))
+            minute = int(data.get("minute"))
+        except Exception:
+            return None
+        weekday = max(0, min(6, weekday))
+        hour = max(0, min(23, hour))
+        minute = max(0, min(59, minute))
+        return {"weekday": weekday, "hour": hour, "minute": minute}
+
+    async def set_weekly_reset_next(self, timestamp: int | None) -> None:
+        if timestamp is None:
+            await self.delete_setting("weekly_reset_next")
+        else:
+            await self.set_setting("weekly_reset_next", str(int(timestamp)))
+
+    async def get_weekly_reset_next(self) -> int:
+        return await self.get_setting_int("weekly_reset_next")
 
     # ---------- weekly totals ----------
     async def clear_weekly_totals(self) -> None:

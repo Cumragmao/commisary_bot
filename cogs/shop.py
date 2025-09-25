@@ -1,31 +1,23 @@
 # cogs/shop.py
 import os
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import discord
 from discord import app_commands
 from discord.ext import commands
-from typing import Optional
+from typing import Optional, Any
 from sheets.manager import SheetManager
 from utils.db import DB
 from utils.validation import normalize_character_name
 
 SHEET_NAME = os.getenv("GOOGLE_SHEET_NAME", "Stonewall_Commisary")
-SHOPKEEPER_ROLE_ID = int(os.getenv("SHOPKEEPER_ROLE_ID", "0"))
-ORDERS_CHANNEL_ID_ENV = int(os.getenv("ORDERS_CHANNEL_ID", "0"))
 
 # UI limits / constants
 MAX_OPTIONS = 25  # Discord max options per select
 EMOJI_CART = "\U0001F6D2"  # ??
 EMOJI_CANCEL = "\U0001F6D1"  # ??
 EMOJI_CHECK = "\u2705"  # ?z
-
-def is_shopkeeper():
-    async def predicate(interaction: discord.Interaction) -> bool:
-        if not isinstance(interaction.user, discord.Member):
-            return False
-        return any(r.id == SHOPKEEPER_ROLE_ID for r in interaction.user.roles)
-    return app_commands.check(predicate)
+WEEKDAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 class TicketActions(discord.ui.View):
     def __init__(self, cog: "ShopCog"):
@@ -34,7 +26,7 @@ class TicketActions(discord.ui.View):
     async def _ensure_shopkeeper(self, i: discord.Interaction) -> bool:
         if not isinstance(i.user, discord.Member):
             return False
-        return any(r.id == SHOPKEEPER_ROLE_ID for r in i.user.roles)
+        return await self.cog.is_shopkeeper_member(i.user)
     @discord.ui.button(style=discord.ButtonStyle.success, label="Fulfill", custom_id="order_fulfill")
     async def fulfill(self, i: discord.Interaction, button: discord.ui.Button):
         await i.response.defer(ephemeral=True)
@@ -302,8 +294,10 @@ class ShopCog(commands.Cog):
         self.sheet = SheetManager(SHEET_NAME, credentials_file=creds)
         self.db = DB(path=os.getenv("DB_PATH", "data/commisary.db"))
         self.panels: dict[int, int] = {}  # user_id -> ephemeral panel message_id
-        self.debug_mode: bool = str(os.getenv("DEBUG_MODE", "false")).lower() in ("1", "true", "yes", "on")
         self._home_view: Optional["ShopHomeView"] = None
+        self._role_cache: dict[str, tuple[float, list[int]]] = {}
+        self._weekly_reset_task: asyncio.Task | None = None
+        self._weekly_reset_lock = asyncio.Lock()
 
     # ---------- helpers ----------
     async def _resolve_user_name(self, guild: Optional[discord.Guild], user_id: int) -> str:
@@ -345,6 +339,46 @@ class ShopCog(commands.Cog):
             embed.add_field(name=n, value=v, inline=inline)
         embed.add_field(name="Status", value=text, inline=False)
 
+    def _invalidate_role_cache(self, key: str | None = None) -> None:
+        if key is None:
+            self._role_cache.clear()
+        else:
+            self._role_cache.pop(key, None)
+
+    async def _get_role_ids(self, cache_key: str) -> list[int]:
+        now = asyncio.get_running_loop().time()
+        cached = self._role_cache.get(cache_key)
+        if cached and now - cached[0] < 60:
+            return cached[1]
+        if cache_key == "shopkeeper":
+            role_ids = await self.db.get_shopkeeper_role_ids()
+        elif cache_key == "admin":
+            role_ids = await self.db.get_admin_role_ids()
+        else:
+            role_ids = []
+        self._role_cache[cache_key] = (now, role_ids)
+        return role_ids
+
+    async def is_shopkeeper_member(self, member: discord.Member) -> bool:
+        role_ids = await self._get_role_ids("shopkeeper")
+        if not role_ids:
+            return False
+        try:
+            return any(role.id in role_ids for role in getattr(member, "roles", []))
+        except Exception:
+            return False
+
+    async def is_admin_member(self, member: discord.Member) -> bool:
+        role_ids = await self._get_role_ids("admin")
+        if role_ids:
+            try:
+                if any(role.id in role_ids for role in getattr(member, "roles", [])):
+                    return True
+            except Exception:
+                pass
+        perms = getattr(member, "guild_permissions", None)
+        return bool(perms and perms.manage_guild)
+
     # ---------- first-run sync ----------
     async def initial_sync(self):
         """If DB has no items yet, pull Storefront from Sheets once."""
@@ -376,12 +410,222 @@ class ShopCog(commands.Cog):
 
     # ---------- settings helpers ----------
     async def get_orders_channel_id(self) -> int:
-        cid = await self.db.get_orders_channel_id()
-        if cid:
-            return cid
-        return int(ORDERS_CHANNEL_ID_ENV or 0)
+        return await self.db.get_orders_channel_id()
     async def get_shop_channel_id(self) -> int:
         return await self.db.get_shop_channel_id()
+
+    def start_background_tasks(self) -> None:
+        if self._weekly_reset_task is None or self._weekly_reset_task.done():
+            self._weekly_reset_task = self.bot.loop.create_task(self._weekly_reset_watcher())
+
+    def cog_unload(self) -> None:
+        task = self._weekly_reset_task
+        if task:
+            task.cancel()
+
+    def _compute_next_reset(self, schedule: dict[str, int], reference: datetime) -> datetime:
+        reference = reference.astimezone(timezone.utc)
+        target = reference.replace(hour=schedule["hour"], minute=schedule["minute"], second=0, microsecond=0)
+        days_ahead = (schedule["weekday"] - target.weekday()) % 7
+        target = target + timedelta(days=days_ahead)
+        if target <= reference:
+            target += timedelta(days=7)
+        return target
+
+    async def _execute_weekly_reset(self, *, reason: str) -> None:
+        async with self._weekly_reset_lock:
+            try:
+                await self.sheet.set_last_reset_date_today()
+            except Exception as exc:
+                print(f"[weekly-reset] Failed to update Sheets: {exc}")
+            await self.db.clear_weekly_totals()
+            ts = int(datetime.now(timezone.utc).timestamp())
+            await self.db.set_setting("weekly_reset_last", str(ts))
+            print(f"[weekly-reset] Weekly totals cleared ({reason}).")
+
+    async def _evaluate_weekly_reset_schedule(self) -> None:
+        schedule = await self.db.get_weekly_reset_schedule()
+        if not schedule:
+            await self.db.set_weekly_reset_next(None)
+            return
+        now = datetime.now(timezone.utc)
+        next_ts = await self.db.get_weekly_reset_next()
+        next_dt = None
+        if next_ts:
+            try:
+                next_dt = datetime.fromtimestamp(next_ts, tz=timezone.utc)
+            except Exception:
+                next_dt = None
+        if next_dt is None or next_dt <= now:
+            next_dt = self._compute_next_reset(schedule, reference=now)
+            await self.db.set_weekly_reset_next(int(next_dt.timestamp()))
+        if now + timedelta(seconds=5) < next_dt:
+            return
+        await self._execute_weekly_reset(reason="scheduled")
+        refreshed = datetime.now(timezone.utc)
+        new_next = self._compute_next_reset(schedule, reference=refreshed + timedelta(seconds=1))
+        await self.db.set_weekly_reset_next(int(new_next.timestamp()))
+
+    async def _weekly_reset_watcher(self) -> None:
+        await self.bot.wait_until_ready()
+        try:
+            while not self.bot.is_closed():
+                try:
+                    await self._evaluate_weekly_reset_schedule()
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    print(f"[weekly-reset] watcher error: {exc}")
+                await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            pass
+
+    async def sync_storefront_from_sheets(self) -> int:
+        rows = await asyncio.to_thread(self.sheet.get_storefront)
+        items = [
+            {
+                "item_id": r.get("item_id") or (r.get("name", "").lower().replace(" ", "-") or "item"),
+                "name": r["name"],
+                "price_cp": int(r.get("price_cp") or 0),
+                "weekly_max": int(r.get("weekly_max") or 0),
+                "note": r.get("note", ""),
+                "category": r.get("category", ""),
+                "for_sale": 1 if r.get("for_sale", True) else 0,
+            }
+            for r in rows
+        ]
+        return await self.db.upsert_items(items)
+
+    async def run_manual_weekly_reset(self) -> None:
+        await self._execute_weekly_reset(reason="manual")
+        schedule = await self.db.get_weekly_reset_schedule()
+        if schedule:
+            next_dt = self._compute_next_reset(schedule, reference=datetime.now(timezone.utc) + timedelta(seconds=1))
+            await self.db.set_weekly_reset_next(int(next_dt.timestamp()))
+
+    async def factory_reset_database(self) -> None:
+        await self.db.factory_reset()
+        self.panels.clear()
+        self._invalidate_role_cache()
+
+    async def _admin_snapshot(self, guild: Optional[discord.Guild]) -> dict[str, Any]:
+        shop_channel_id = await self.db.get_shop_channel_id()
+        orders_channel_id = await self.db.get_orders_channel_id()
+        shopkeeper_roles = await self.db.get_shopkeeper_role_ids()
+        admin_roles = await self.db.get_admin_role_ids()
+        schedule = await self.db.get_weekly_reset_schedule()
+        next_ts = await self.db.get_weekly_reset_next()
+        last_reset = await self.db.get_setting_int("weekly_reset_last")
+
+        def format_channel(cid: int) -> str:
+            if not cid:
+                return "Not set"
+            if guild:
+                ch = guild.get_channel(cid)
+                if isinstance(ch, discord.TextChannel):
+                    return ch.mention
+            return f"`{cid}`"
+
+        def format_roles(role_ids: list[int]) -> str:
+            if not role_ids:
+                return "Not set"
+            mentions = []
+            for rid in role_ids:
+                if guild:
+                    role = guild.get_role(rid)
+                    if role:
+                        mentions.append(role.mention)
+                        continue
+                mentions.append(f"`@{rid}`")
+            return ", ".join(mentions)
+
+        schedule_display = "Not configured"
+        next_display = "—"
+        if schedule:
+            weekday = WEEKDAY_NAMES[schedule["weekday"] % 7]
+            schedule_display = f"{weekday} {schedule['hour']:02d}:{schedule['minute']:02d} UTC"
+            if next_ts:
+                try:
+                    next_dt = datetime.fromtimestamp(next_ts, tz=timezone.utc)
+                    next_display = next_dt.strftime("%Y-%m-%d %H:%M UTC")
+                except Exception:
+                    next_display = "—"
+        last_display = "—"
+        if last_reset:
+            try:
+                last_dt = datetime.fromtimestamp(last_reset, tz=timezone.utc)
+                last_display = last_dt.strftime("%Y-%m-%d %H:%M UTC")
+            except Exception:
+                last_display = "—"
+
+        return {
+            "shop_channel_id": shop_channel_id,
+            "orders_channel_id": orders_channel_id,
+            "shopkeeper_roles": shopkeeper_roles,
+            "admin_roles": admin_roles,
+            "shop_channel": format_channel(shop_channel_id),
+            "orders_channel": format_channel(orders_channel_id),
+            "shopkeeper_roles_display": format_roles(shopkeeper_roles),
+            "admin_roles_display": format_roles(admin_roles),
+            "weekly_schedule": schedule_display,
+            "weekly_next": next_display,
+            "weekly_last": last_display,
+        }
+
+    async def build_admin_home_embed(self, guild: Optional[discord.Guild]) -> discord.Embed:
+        snapshot = await self._admin_snapshot(guild)
+        embed = discord.Embed(
+            title="Admin Control Panel",
+            description="Use the buttons below to configure the shop and database settings.",
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(name="Shop Window Channel", value=snapshot["shop_channel"], inline=True)
+        embed.add_field(name="Orders Channel", value=snapshot["orders_channel"], inline=True)
+        embed.add_field(name="Shopkeeper Roles", value=snapshot["shopkeeper_roles_display"], inline=False)
+        embed.add_field(name="Admin Roles", value=snapshot["admin_roles_display"], inline=False)
+        embed.add_field(
+            name="Weekly Reset",
+            value=f"{snapshot['weekly_schedule']}\nNext: {snapshot['weekly_next']}\nLast: {snapshot['weekly_last']}",
+            inline=False,
+        )
+        return embed
+
+    async def build_admin_setup_embed(self, guild: Optional[discord.Guild]) -> discord.Embed:
+        snapshot = await self._admin_snapshot(guild)
+        embed = discord.Embed(
+            title="Setup",
+            description="Select the channels and roles used by the commissary.",
+            color=discord.Color.dark_blue(),
+        )
+        embed.add_field(name="Shop Window Channel", value=snapshot["shop_channel"], inline=False)
+        embed.add_field(name="Orders Channel", value=snapshot["orders_channel"], inline=False)
+        embed.add_field(name="Shopkeeper Roles", value=snapshot["shopkeeper_roles_display"], inline=False)
+        embed.add_field(name="Admin Roles", value=snapshot["admin_roles_display"], inline=False)
+        return embed
+
+    async def build_admin_database_embed(self, guild: Optional[discord.Guild]) -> discord.Embed:
+        snapshot = await self._admin_snapshot(guild)
+        embed = discord.Embed(
+            title="Database Maintenance",
+            description="Manage weekly resets, sync inventory, and maintenance tasks.",
+            color=discord.Color.dark_teal(),
+        )
+        embed.add_field(
+            name="Weekly Reset Schedule",
+            value=f"{snapshot['weekly_schedule']}\nNext: {snapshot['weekly_next']}\nLast: {snapshot['weekly_last']}",
+            inline=False,
+        )
+        embed.add_field(
+            name="Sync Storefront",
+            value="Use this to pull the latest items from Google Sheets into the bot.",
+            inline=False,
+        )
+        embed.add_field(
+            name="Factory Reset",
+            value="Clears all data and settings. Use with caution.",
+            inline=False,
+        )
+        return embed
 
     # ---------- shop home (static pinned message) ----------
     async def ensure_shop_home(self, guild: discord.Guild | None = None) -> None:
@@ -1082,79 +1326,23 @@ class ShopCog(commands.Cog):
 
     # ---------- commands ----------
     # Removed the public /shop command. Use the pinned "Open Shop" button instead.
-    @app_commands.command(name="shopkeeper_set_orders_channel", description="Set the Orders/Tickets channel")
-    @is_shopkeeper()
-    async def shopkeeper_set_orders_channel(self, interaction: discord.Interaction, channel: discord.TextChannel):
-        await interaction.response.defer(ephemeral=True)
-        await self.db.set_orders_channel_id(int(channel.id))
-        await interaction.followup.send(f"Orders channel set to {channel.mention}.", ephemeral=True)
-    @app_commands.command(name="shopkeeper_setup_shop", description="Select the Shop channel and create/pin the shop window")
-    @is_shopkeeper()
-    async def shopkeeper_setup_shop(self, interaction: discord.Interaction, channel: discord.TextChannel):
-        await interaction.response.defer(ephemeral=True)
-        await self.db.set_shop_channel_id(int(channel.id))
 
-        # Create or update the pinned shop home message
-        await self.ensure_shop_home(guild=interaction.guild)
-        await interaction.followup.send(f"Shop window initialized in {channel.mention} and pinned (if permitted).", ephemeral=True)
-    @app_commands.command(
-        name="shopkeeper_sync_prices",
-        description="Pull Storefront (For Sale=TRUE) from Sheets into the bot.",
-    )
-    @is_shopkeeper()
-    async def shopkeeper_sync_prices(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        rows = await asyncio.to_thread(self.sheet.get_storefront)
-        items = []
-        for r in rows:
-            items.append(
-                {
-                    "item_id": r.get("item_id")
-                    or (r.get("name", "").lower().replace(" ", "-") or "item"),
-                    "name": r["name"],
-                    "price_cp": int(r.get("price_cp") or 0),
-                    "weekly_max": int(r.get("weekly_max") or 0),
-                    "note": r.get("note", ""),
-                    "category": r.get("category", ""),
-                    "for_sale": 1 if r.get("for_sale", True) else 0,
-                }
-            )
-        n = await self.db.upsert_items(items)
-
-        # Clean message without mojibake
-        await interaction.followup.send(
-            f"{EMOJI_CHECK} Synced {n} item(s) from Sheets into the bot.", ephemeral=True
-        )
-    @app_commands.command(name="shopkeeper_reset_week", description="Set Config.LastResetDate to today")
-    @is_shopkeeper()
-    async def shopkeeper_reset_week(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
+    @app_commands.command(name="shop_admin", description="Open the commissary admin panel.")
+    async def shop_admin(self, interaction: discord.Interaction):
+        if not isinstance(interaction.user, discord.Member):
+            return await interaction.response.send_message("This command can only be used inside a server.", ephemeral=True)
+        if not await self.is_admin_member(interaction.user):
+            return await interaction.response.send_message("You need an admin role to open this panel.", ephemeral=True)
+        view = AdminHomeView(self, interaction.user.id)
+        embed = await view.build_embed(interaction.guild)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
         try:
-            # This is an async Sheets call; call it directly (not via to_thread)
-            await self.sheet.set_last_reset_date_today()
-            # Reset local weekly totals so weekly caps start fresh
-            await self.db.clear_weekly_totals()
-        except Exception as e:
-            return await interaction.followup.send(f"Failed to reset week: {e}", ephemeral=True)
-        await interaction.followup.send(f"{EMOJI_CHECK} Weekly totals cleared and LastResetDate set to today.", ephemeral=True)
+            message = await interaction.original_response()
+            view.message_id = message.id
+        except Exception:
+            pass
 
-    @app_commands.command(
-        name="shop_factoryreset",
-        description="[DEBUG] Wipe local database (items, carts, orders, characters).",
-    )
-    @is_shopkeeper()
-    async def shop_factoryreset(self, interaction: discord.Interaction):
-        if not self.debug_mode:
-            return await interaction.response.send_message(
-                "Factory reset is disabled. Set DEBUG_MODE=true to enable.", ephemeral=True
-            )
-        await interaction.response.defer(ephemeral=True)
-        await self.db.factory_reset()
-
-        # Clean message without mojibake
-        await interaction.followup.send(f"{EMOJI_CHECK} Local database reset.", ephemeral=True)
-
-# ---------- extension entry point ----------
+    # ---------- extension entry point ----------
 
 async def setup(bot: commands.Bot):
     cog = ShopCog(bot)
@@ -1166,6 +1354,7 @@ async def setup(bot: commands.Bot):
     cog._home_view = home
     bot.add_view(home)
     bot.loop.create_task(cog.initial_sync())
+    cog.start_background_tasks()
 
     # Ensure the shop home exists/pinned if configured
     async def _late_ensure():
@@ -1203,3 +1392,316 @@ class ShopHomeView(discord.ui.View):
         await self.cog._ensure_panel(interaction)
         embed, view = await self.cog._render_panel(interaction.user)
         await self.cog._edit_panel(interaction, embed, view)
+# ---------- admin views ----------
+
+class BaseAdminView(discord.ui.View):
+    def __init__(self, cog: "ShopCog", user_id: int, *, timeout: float | None = 300):
+        super().__init__(timeout=timeout)
+        self.cog = cog
+        self.user_id = user_id
+        self.message_id: int | None = None
+
+    def attach(self, message_id: int) -> "BaseAdminView":
+        self.message_id = message_id
+        return self
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.message_id is None and interaction.message:
+            self.message_id = interaction.message.id
+        if int(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("This admin panel belongs to someone else.", ephemeral=True)
+            return False
+        if not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("This panel can only be used inside the server.", ephemeral=True)
+            return False
+        if not await self.cog.is_admin_member(interaction.user):
+            await interaction.response.send_message("You need an admin role to do that.", ephemeral=True)
+            return False
+        return True
+
+    async def build_embed(self, guild: Optional[discord.Guild]) -> discord.Embed:
+        raise NotImplementedError
+
+    async def update_message(
+        self,
+        interaction: discord.Interaction,
+        *,
+        embed: Optional[discord.Embed] = None,
+        view: Optional["BaseAdminView"] = None,
+    ) -> None:
+        target_view = view or self
+        if isinstance(target_view, BaseAdminView):
+            target_view.message_id = self.message_id
+            embed = embed or await target_view.build_embed(interaction.guild)
+        else:
+            embed = embed or await self.build_embed(interaction.guild)
+        if interaction.response.is_done():
+            await interaction.followup.edit_message(message_id=self.message_id, embed=embed, view=target_view)
+        else:
+            await interaction.response.edit_message(embed=embed, view=target_view)
+
+    async def notify_and_refresh(self, interaction: discord.Interaction, message: str) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=False)
+        await self.update_message(interaction)
+        if message:
+            await interaction.followup.send(message, ephemeral=True)
+
+    async def transition(self, interaction: discord.Interaction, view: "BaseAdminView") -> None:
+        view.message_id = self.message_id
+        await interaction.response.defer(ephemeral=True, thinking=False)
+        embed = await view.build_embed(interaction.guild)
+        await interaction.followup.edit_message(message_id=self.message_id, embed=embed, view=view)
+
+
+class AdminHomeView(BaseAdminView):
+    async def build_embed(self, guild: Optional[discord.Guild]) -> discord.Embed:
+        return await self.cog.build_admin_home_embed(guild)
+
+    @discord.ui.button(label="Setup", style=discord.ButtonStyle.primary)
+    async def open_setup(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await self.transition(interaction, AdminSetupView(self.cog, self.user_id).attach(self.message_id))
+
+    @discord.ui.button(label="Configure Database", style=discord.ButtonStyle.secondary)
+    async def open_database(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await self.transition(interaction, AdminDatabaseView(self.cog, self.user_id).attach(self.message_id))
+
+
+class AdminSetupView(BaseAdminView):
+    def __init__(self, cog: "ShopCog", user_id: int):
+        super().__init__(cog, user_id)
+        self.add_item(_ShopChannelSelect(self))
+        self.add_item(_OrdersChannelSelect(self))
+        self.add_item(_ShopkeeperRoleSelect(self))
+        self.add_item(_AdminRoleSelect(self))
+
+    async def build_embed(self, guild: Optional[discord.Guild]) -> discord.Embed:
+        return await self.cog.build_admin_setup_embed(guild)
+
+    @discord.ui.button(label="Clear Shopkeeper Roles", style=discord.ButtonStyle.secondary, row=4)
+    async def clear_shop_roles(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await self.cog.db.set_shopkeeper_role_ids([])
+        self.cog._invalidate_role_cache("shopkeeper")
+        await self.notify_and_refresh(interaction, "Shopkeeper roles cleared.")
+
+    @discord.ui.button(label="Clear Admin Roles", style=discord.ButtonStyle.secondary, row=4)
+    async def clear_admin_roles(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await self.cog.db.set_admin_role_ids([])
+        self.cog._invalidate_role_cache("admin")
+        await self.notify_and_refresh(
+            interaction,
+            "Admin roles cleared. Users with Manage Server can still open the panel.",
+        )
+
+    @discord.ui.button(label="Back", style=discord.ButtonStyle.secondary, row=4)
+    async def back(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await self.transition(interaction, AdminHomeView(self.cog, self.user_id).attach(self.message_id))
+
+
+class AdminDatabaseView(BaseAdminView):
+    async def build_embed(self, guild: Optional[discord.Guild]) -> discord.Embed:
+        return await self.cog.build_admin_database_embed(guild)
+
+    @discord.ui.button(label="Set Weekly Reset", style=discord.ButtonStyle.primary)
+    async def set_weekly_reset(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.send_modal(WeeklyResetModal(self))
+
+    @discord.ui.button(label="Clear Weekly Reset", style=discord.ButtonStyle.secondary)
+    async def clear_weekly_reset(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await self.cog.db.clear_weekly_reset_schedule()
+        await self.notify_and_refresh(interaction, "Weekly reset schedule cleared.")
+
+    @discord.ui.button(label="Manual Reset Weeklies", style=discord.ButtonStyle.secondary, row=1)
+    async def manual_reset(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=False)
+        try:
+            await self.cog.run_manual_weekly_reset()
+            msg = f"{EMOJI_CHECK} Weekly totals reset."
+        except Exception as exc:
+            msg = f"Failed to reset weekly totals: {exc}"
+        await self.update_message(interaction)
+        await interaction.followup.send(msg, ephemeral=True)
+
+    @discord.ui.button(label="Sync Prices/Items", style=discord.ButtonStyle.primary, row=1)
+    async def sync_prices(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=False)
+        try:
+            count = await self.cog.sync_storefront_from_sheets()
+            msg = f"{EMOJI_CHECK} Synced {count} item(s) from Sheets."
+        except Exception as exc:
+            msg = f"Failed to sync storefront: {exc}"
+        await self.update_message(interaction)
+        await interaction.followup.send(msg, ephemeral=True)
+
+    @discord.ui.button(label="Factory Reset", style=discord.ButtonStyle.danger, row=2)
+    async def factory_reset(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        confirm = FactoryResetConfirm(self.cog, self.user_id, parent=self).attach(self.message_id)
+        embed = await confirm.build_embed(interaction.guild)
+        await interaction.response.edit_message(embed=embed, view=confirm)
+
+    @discord.ui.button(label="Back", style=discord.ButtonStyle.secondary, row=4)
+    async def back(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await self.transition(interaction, AdminHomeView(self.cog, self.user_id).attach(self.message_id))
+
+
+class _ShopChannelSelect(discord.ui.ChannelSelect):
+    def __init__(self, view: AdminSetupView):
+        super().__init__(
+            channel_types=[discord.ChannelType.text],
+            placeholder="Select shop window channel",
+            min_values=1,
+            max_values=1,
+            row=0,
+        )
+        self.parent_view = view
+
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        value = self.values[0]
+        channel_id = int(getattr(value, "id", value))
+        await self.parent_view.cog.db.set_shop_channel_id(channel_id)
+        try:
+            await self.parent_view.cog.ensure_shop_home(interaction.guild)
+        except Exception:
+            pass
+        mention = f"<#{channel_id}>"
+        if interaction.guild:
+            channel = interaction.guild.get_channel(channel_id)
+            if isinstance(channel, discord.TextChannel):
+                mention = channel.mention
+        await self.parent_view.notify_and_refresh(interaction, f"Shop window channel set to {mention}.")
+
+
+class _OrdersChannelSelect(discord.ui.ChannelSelect):
+    def __init__(self, view: AdminSetupView):
+        super().__init__(
+            channel_types=[discord.ChannelType.text],
+            placeholder="Select orders channel",
+            min_values=1,
+            max_values=1,
+            row=1,
+        )
+        self.parent_view = view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        value = self.values[0]
+        channel_id = int(getattr(value, "id", value))
+        await self.parent_view.cog.db.set_orders_channel_id(channel_id)
+        mention = f"<#{channel_id}>"
+        if interaction.guild:
+            channel = interaction.guild.get_channel(channel_id)
+            if isinstance(channel, discord.TextChannel):
+                mention = channel.mention
+        await self.parent_view.notify_and_refresh(interaction, f"Orders channel set to {mention}.")
+
+
+class _ShopkeeperRoleSelect(discord.ui.RoleSelect):
+    def __init__(self, view: AdminSetupView):
+        super().__init__(placeholder="Select shopkeeper roles", min_values=1, max_values=10, row=2)
+        self.parent_view = view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        roles = [role for role in self.values if isinstance(role, discord.Role)]
+        await self.parent_view.cog.db.set_shopkeeper_role_ids([role.id for role in roles])
+        self.parent_view.cog._invalidate_role_cache("shopkeeper")
+        names = ", ".join(role.mention for role in roles) if roles else "Not set"
+        await self.parent_view.notify_and_refresh(interaction, f"Shopkeeper roles updated: {names}.")
+
+
+class _AdminRoleSelect(discord.ui.RoleSelect):
+    def __init__(self, view: AdminSetupView):
+        super().__init__(placeholder="Select admin roles", min_values=1, max_values=10, row=3)
+        self.parent_view = view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        roles = [role for role in self.values if isinstance(role, discord.Role)]
+        await self.parent_view.cog.db.set_admin_role_ids([role.id for role in roles])
+        self.parent_view.cog._invalidate_role_cache("admin")
+        names = ", ".join(role.mention for role in roles) if roles else "Not set"
+        await self.parent_view.notify_and_refresh(interaction, f"Admin roles updated: {names}.")
+
+
+class WeeklyResetModal(discord.ui.Modal):
+    def __init__(self, view: AdminDatabaseView):
+        super().__init__(title="Set Weekly Reset")
+        self.parent_view = view
+        self.day = discord.ui.TextInput(label="Day of week", placeholder="Monday")
+        self.time = discord.ui.TextInput(label="Time (HH:MM, 24h UTC)", placeholder="05:00")
+        self.add_item(self.day)
+        self.add_item(self.time)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        mapping = {name.lower(): idx for idx, name in enumerate(WEEKDAY_NAMES)}
+        day_value = self.day.value.strip().lower()
+        if day_value not in mapping:
+            await interaction.response.send_message(
+                "Invalid day of week. Use names like Monday, Tuesday, etc.",
+                ephemeral=True,
+            )
+            return
+        time_value = self.time.value.strip()
+        try:
+            hour_str, minute_str = time_value.split(":", 1)
+            hour = int(hour_str)
+            minute = int(minute_str)
+        except Exception:
+            await interaction.response.send_message(
+                "Invalid time. Use HH:MM in 24-hour format (UTC).",
+                ephemeral=True,
+            )
+            return
+        if not (0 <= hour < 24 and 0 <= minute < 60):
+            await interaction.response.send_message("Hour must be 0-23 and minute 0-59.", ephemeral=True)
+            return
+        weekday = mapping[day_value]
+        await self.parent_view.cog.db.set_weekly_reset_schedule(weekday, hour, minute)
+        next_dt = self.parent_view.cog._compute_next_reset(
+            {"weekday": weekday, "hour": hour, "minute": minute},
+            reference=datetime.now(timezone.utc),
+        )
+        await self.parent_view.cog.db.set_weekly_reset_next(int(next_dt.timestamp()))
+        message = (
+            f"Weekly reset scheduled for {WEEKDAY_NAMES[weekday]} {hour:02d}:{minute:02d} UTC. "
+            f"Next reset at {next_dt.strftime('%Y-%m-%d %H:%M UTC')}"
+        )
+        await interaction.response.send_message(message, ephemeral=True)
+        if self.parent_view.message_id is not None:
+            embed = await self.parent_view.build_embed(interaction.guild)
+            await interaction.followup.edit_message(message_id=self.parent_view.message_id, embed=embed, view=self.parent_view)
+
+
+class FactoryResetConfirm(BaseAdminView):
+    def __init__(self, cog: "ShopCog", user_id: int, *, parent: AdminDatabaseView):
+        super().__init__(cog, user_id, timeout=60)
+        self.parent = parent
+
+    async def build_embed(self, guild: Optional[discord.Guild]) -> discord.Embed:
+        return discord.Embed(
+            title="Confirm Factory Reset",
+            description=(
+                "This will delete all items, carts, orders, characters, and settings stored by the bot.\n"
+                "This cannot be undone."
+            ),
+            color=discord.Color.red(),
+        )
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=False)
+        try:
+            await self.cog.factory_reset_database()
+            msg = "Factory reset complete."
+        except Exception as exc:
+            msg = f"Factory reset failed: {exc}"
+        self.parent.message_id = self.message_id
+        embed = await self.parent.build_embed(interaction.guild)
+        await interaction.followup.edit_message(message_id=self.message_id, embed=embed, view=self.parent)
+        await interaction.followup.send(msg, ephemeral=True)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=False)
+        self.parent.message_id = self.message_id
+        embed = await self.parent.build_embed(interaction.guild)
+        await interaction.followup.edit_message(message_id=self.message_id, embed=embed, view=self.parent)
+        await interaction.followup.send("Factory reset cancelled.", ephemeral=True)
+
