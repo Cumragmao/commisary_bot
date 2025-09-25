@@ -27,6 +27,21 @@ class TicketActions(discord.ui.View):
         if not isinstance(i.user, discord.Member):
             return False
         return await self.cog.is_shopkeeper_member(i.user)
+
+    async def _set_controls_disabled(self, message: Optional[discord.Message], disabled: bool) -> None:
+        if message is None:
+            return
+        changed = False
+        for child in self.children:
+            if hasattr(child, "disabled") and child.disabled != disabled:
+                child.disabled = disabled
+                changed = True
+        if changed:
+            try:
+                await message.edit(view=self)
+            except Exception:
+                pass
+
     @discord.ui.button(style=discord.ButtonStyle.success, label="Fulfill", custom_id="order_fulfill")
     async def fulfill(self, i: discord.Interaction, button: discord.ui.Button):
         await i.response.defer(ephemeral=True)
@@ -39,72 +54,77 @@ class TicketActions(discord.ui.View):
         lines = await self.cog.db.get_lines(order_id)
         # Resolve a readable Discord name for the buyer
         buyer_name = await self.cog._resolve_user_name(i.guild, int(order["user_id"]))
-        await self.cog.sheet.log_lines_to_requests(
-            lines=lines,
-            discord_id=int(order["user_id"]),
-            discord_name=buyer_name,
-            ticket_id=i.message.id,
-            status="Fulfilled",
-            assigned_to=str(i.user),
-            decrement_stock=True,
-        )
-        # Track fulfilled quantities for weekly caps
+        await self._set_controls_disabled(i.message, True)
         try:
-            await self.cog.db.inc_weekly_totals_for_order(order_id)
+            await self.cog.sheet.log_lines_to_requests(
+                lines=lines,
+                discord_id=int(order["user_id"]),
+                discord_name=buyer_name,
+                ticket_id=i.message.id,
+                status="Fulfilled",
+                assigned_to=str(i.user),
+                decrement_stock=True,
+            )
+            # Track fulfilled quantities for weekly caps
+            try:
+                await self.cog.db.inc_weekly_totals_for_order(order_id)
+            except Exception:
+                pass
+            await self.cog.db.close_order(order_id, "fulfilled")
+
+            # Edit the ticket embed and remove buttons so it can't be double-processed
+            try:
+                emb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order")
+                ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                self.cog._set_status_field(emb, f"{EMOJI_CHECK} Fulfilled by {i.user} at {ts}")
+                await i.message.edit(embed=emb, view=None)
+            except Exception:
+                pass
+
+            # Update shopper receipt thread, if present
+            try:
+                thr = await self.cog.db.get_order_thread(order_id)
+                thread_id = int(thr.get("thread_channel_id") or 0)
+                msg_id = int(thr.get("thread_message_id") or 0)
+                if thread_id and msg_id and i.guild:
+                    tchan = i.guild.get_channel(thread_id)
+                    if tchan is None:
+                        try:
+                            tchan = await i.guild.fetch_channel(thread_id)
+                        except Exception:
+                            tchan = None
+                    if isinstance(tchan, discord.Thread):
+                        try:
+                            if getattr(tchan, "archived", False):
+                                await tchan.edit(archived=False, locked=False)
+                        except Exception:
+                            pass
+                        try:
+                            tmsg = await tchan.fetch_message(msg_id)
+                            temb = tmsg.embeds[0] if tmsg.embeds else discord.Embed(title="Order Receipt")
+                            ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                            temb.add_field(name="Status", value=f"{EMOJI_CHECK} Fulfilled by {i.user} at {ts}", inline=False)
+                            await tmsg.edit(embed=temb, view=None)
+                        except Exception:
+                            pass
+
+                        # Tag the order owner about fulfillment
+                        try:
+                            owner_id = int(order.get("user_id") or 0)
+                            ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                            await tchan.send(f"\u2705 <@{owner_id}>, your order has been fulfilled by {i.user} at {ts}.")
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+            # Final confirmation to the shopkeeper
+            await i.followup.send(f"\u2705 Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
+            return
         except Exception:
-            pass
-        await self.cog.db.close_order(order_id, "fulfilled")
+            await self._set_controls_disabled(i.message, False)
+            raise
 
-        # Edit the ticket embed and remove buttons so it can't be double-processed
-        try:
-            emb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order")
-            ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-            self.cog._set_status_field(emb, f"{EMOJI_CHECK} Fulfilled by {i.user} at {ts}")
-            await i.message.edit(embed=emb, view=None)
-        except Exception:
-            pass
-
-        # Update shopper receipt thread, if present
-        try:
-            thr = await self.cog.db.get_order_thread(order_id)
-            thread_id = int(thr.get("thread_channel_id") or 0)
-            msg_id = int(thr.get("thread_message_id") or 0)
-            if thread_id and msg_id and i.guild:
-                tchan = i.guild.get_channel(thread_id)
-                if tchan is None:
-                    try:
-                        tchan = await i.guild.fetch_channel(thread_id)
-                    except Exception:
-                        tchan = None
-                if isinstance(tchan, discord.Thread):
-                    try:
-                        if getattr(tchan, "archived", False):
-                            await tchan.edit(archived=False, locked=False)
-                    except Exception:
-                        pass
-                    try:
-                        tmsg = await tchan.fetch_message(msg_id)
-                        temb = tmsg.embeds[0] if tmsg.embeds else discord.Embed(title="Order Receipt")
-                        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                        temb.add_field(name="Status", value=f"{EMOJI_CHECK} Fulfilled by {i.user} at {ts}", inline=False)
-                        await tmsg.edit(embed=temb, view=None)
-                    except Exception:
-                        pass
-
-                    # Tag the order owner about fulfillment
-                    try:
-                        owner_id = int(order.get("user_id") or 0)
-                        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                        await tchan.send(f"\u2705 <@{owner_id}>, your order has been fulfilled by {i.user} at {ts}.")
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-
-        # Final confirmation to the shopkeeper
-        await i.followup.send(f"\u2705 Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
-        return
-        await i.followup.send(f"{EMOJI_CHECK} Fulfilled. Logged to Sheets and stock updated.", ephemeral=True)
     @discord.ui.button(style=discord.ButtonStyle.danger, label="Cancel", custom_id="order_cancel")
     async def cancel(self, i: discord.Interaction, button: discord.ui.Button):
         await i.response.defer(ephemeral=True)
