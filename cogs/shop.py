@@ -314,6 +314,7 @@ class ShopCog(commands.Cog):
         self.sheet = SheetManager(SHEET_NAME, credentials_file=creds)
         self.db = DB(path=os.getenv("DB_PATH", "data/commisary.db"))
         self.panels: dict[int, int] = {}  # user_id -> ephemeral panel message_id
+        self._panel_filters: dict[int, dict[str, str]] = {}  # ephemeral per-user UI filters
         self._home_view: Optional["ShopHomeView"] = None
         self._role_cache: dict[str, tuple[float, list[int]]] = {}
         self._weekly_reset_task: asyncio.Task | None = None
@@ -806,17 +807,59 @@ class ShopCog(commands.Cog):
                     pass
         except Exception:
             pass
+
     async def _render_panel(self, user: discord.abc.User) -> tuple[discord.Embed, discord.ui.View]:
         items = await self.db.get_storefront()
-        active_char = await self.db.get_active_character(user.id)
-        chars = await self.db.list_characters(user.id)
-        cart_info = await self.db.get_cart(user.id)
+        user_id = int(user.id)
+        active_char = await self.db.get_active_character(user_id)
+        chars = await self.db.list_characters(user_id)
+        cart_info = await self.db.get_cart(user_id)
         lines = cart_info.get("lines", [])
         embed = discord.Embed(
             title="Stonewall Commisary",
-            description="Select an item to add to your cart.",
+            description="Select a category to browse items, then choose an item to add to your cart.",
             color=discord.Color.blurple(),
         )
+
+        categories: dict[str, list[dict[str, Any]]] = {}
+        for it in items:
+            raw_category = (it.get("category") or "").strip()
+            category_name = raw_category or "Uncategorized"
+            bucket = categories.setdefault(category_name, [])
+            bucket.append(it)
+        for bucket in categories.values():
+            bucket.sort(key=lambda row: row.get("name", "").casefold())
+        sorted_categories = sorted(categories.keys(), key=lambda name: name.casefold())
+
+        selected_category = self._panel_filters.get(user_id, {}).get("category")
+        if selected_category and selected_category not in categories:
+            self._panel_filters.pop(user_id, None)
+            selected_category = None
+        effective_category = selected_category
+        if not effective_category and len(sorted_categories) == 1:
+            effective_category = sorted_categories[0]
+
+        if effective_category:
+            count = len(categories.get(effective_category, []))
+            suffix = "item" if count == 1 else "items"
+            embed.add_field(
+                name="Browsing",
+                value=f"{effective_category} ({count} {suffix})",
+                inline=False,
+            )
+        elif items:
+            embed.add_field(
+                name="Browsing",
+                value="Choose a category to view items.",
+                inline=False,
+            )
+        else:
+            embed.add_field(
+                name="Browsing",
+                value="No items available right now.",
+                inline=False,
+            )
+
         if lines:
             cart_desc = self._format_line_items(lines)
             total = sum(int(ln["qty"]) * int(ln["price_cp"]) for ln in lines)
@@ -836,6 +879,7 @@ class ShopCog(commands.Cog):
             ]
             ph = active_char or "Choose Character"
             char_select = discord.ui.Select(placeholder=ph, options=char_options, row=0)
+
             async def on_pick_char(i: discord.Interaction):
                 # Set the active character and refresh the panel so the label updates
                 await i.response.defer(ephemeral=True)
@@ -845,19 +889,73 @@ class ShopCog(commands.Cog):
                     await self._edit_panel(i, embed2, view2)
                 except Exception:
                     pass
+
             char_select.callback = on_pick_char
             view.add_item(char_select)
-        if items:
+
+        # Category selector to filter items
+        if sorted_categories:
+            ordered_categories = sorted_categories
+            if effective_category and effective_category in sorted_categories:
+                ordered_categories = [effective_category] + [
+                    name for name in sorted_categories if name != effective_category
+                ]
+            ordered_categories = ordered_categories[:MAX_OPTIONS]
+            category_options: list[discord.SelectOption] = []
+            category_map: dict[str, str] = {}
+            for idx, name in enumerate(ordered_categories):
+                count = len(categories.get(name, []))
+                suffix = "item" if count == 1 else "items"
+                label = f"{name} ({count} {suffix})"[:100]
+                value = f"cat_{idx}"
+                option = discord.SelectOption(label=label, value=value, default=name == effective_category)
+                category_options.append(option)
+                category_map[value] = name
+            placeholder = effective_category or (ordered_categories[0] if len(ordered_categories) == 1 else "Choose a category")
+            category_select = discord.ui.Select(
+                placeholder=placeholder[:100],
+                options=category_options,
+                row=1,
+                min_values=1,
+                max_values=1,
+            )
+            async def on_pick_category(i: discord.Interaction):
+                await i.response.defer(ephemeral=True)
+                raw_value = category_select.values[0]
+                chosen = category_map.get(raw_value)
+                uid = int(i.user.id)
+                if chosen:
+                    self._panel_filters[uid] = {"category": chosen}
+                else:
+                    self._panel_filters.pop(uid, None)
+                embed2, view2 = await self._render_panel(i.user)
+                await self._edit_panel(i, embed2, view2)
+
+            category_select.callback = on_pick_category
+            view.add_item(category_select)
+
+        filtered_items: list[dict[str, Any]] = []
+        if effective_category:
+            filtered_items = categories.get(effective_category, [])
+        elif not sorted_categories:
+            filtered_items = items
+
+        if filtered_items:
             options = []
-            for it in items[:MAX_OPTIONS]:
+            for it in filtered_items[:MAX_OPTIONS]:
+                description = f"{self.sheet.format_cp(int(it['price_cp']))} | Weekly max {int(it.get('weekly_max',0))}"
                 options.append(
                     discord.SelectOption(
                         label=it["name"][:100],
                         value=it["item_id"],
-                        description=f"{self.sheet.format_cp(int(it['price_cp']))} | Weekly max {int(it.get('weekly_max',0))}"[:100],
+                        description=description[:100],
                     )
                 )
-            select = discord.ui.Select(placeholder="Choose an item", options=options, row=1)
+            placeholder = "Choose an item"
+            if effective_category:
+                placeholder = f"Choose item ({effective_category})"
+            select = discord.ui.Select(placeholder=placeholder[:100], options=options, row=2)
+
             async def on_pick(i: discord.Interaction):
                 item_id = select.values[0]
 
@@ -871,6 +969,7 @@ class ShopCog(commands.Cog):
                 item = next((x for x in items if x["item_id"] == item_id), None)
                 if not item:
                     return await i.response.send_message("Item not found.", ephemeral=True)
+
                 class QuantityModal(discord.ui.Modal, title="Enter Quantity"):
                     def __init__(self, cog: "ShopCog", item: dict):
                         super().__init__(timeout=300)
@@ -880,6 +979,7 @@ class ShopCog(commands.Cog):
                             label="Quantity", placeholder="e.g., 1", required=True, min_length=1, max_length=4
                         )
                         self.add_item(self.qty)
+
                     async def on_submit(self, mi: discord.Interaction):
                         await mi.response.defer(ephemeral=True)
                         try:
@@ -924,15 +1024,31 @@ class ShopCog(commands.Cog):
                         )
                         embed2, view2 = await self.cog._render_panel(mi.user)
                         await self.cog._edit_panel(mi, embed2, view2)
+
                 await i.response.send_modal(QuantityModal(self, item))
+
             select.callback = on_pick
             view.add_item(select)
+        else:
+            placeholder = "No items available"
+            if items and sorted_categories:
+                placeholder = "Choose a category first"
+            empty_label = "No items available"
+            if items and sorted_categories:
+                empty_label = "Select a category"
+            empty_select = discord.ui.Select(
+                placeholder=placeholder[:100],
+                options=[discord.SelectOption(label=empty_label, value="none")],
+                row=2,
+                disabled=True,
+            )
+            view.add_item(empty_select)
 
         # (inline per-line cart controls removed)
 
-        # Row 2: navigation buttons to subviews
-        btn_manage_cart = discord.ui.Button(label="ÃƒÂ°Ã…Â¸Ã¢â‚¬ÂºÃ¢â‚¬â„¢ Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=2)
-        btn_manage_chars = discord.ui.Button(label="ÃƒÂ°Ã…Â¸Ã¢â‚¬ËœÃ‚Â¤ Add / Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=2)
+        # Row 3: navigation buttons to subviews
+        btn_manage_cart = discord.ui.Button(label="ÃƒÂ°Ã…Â¸Ã¢â‚¬ÂºÃ¢â‚¬â„¢ Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=3)
+        btn_manage_chars = discord.ui.Button(label="ÃƒÂ°Ã…Â¸Ã¢â‚¬ËœÃ‚Â¤ Add / Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=3)
 
         # Normalize labels to ASCII/escaped Unicode
         btn_manage_cart.label = f"{EMOJI_CART} Manage Cart"
@@ -949,7 +1065,7 @@ class ShopCog(commands.Cog):
         btn_manage_chars.callback = on_manage_chars
         view.add_item(btn_manage_cart)
         view.add_item(btn_manage_chars)
-        row = 3
+        row = 4
         btn_clear = discord.ui.Button(
             label="ÃƒÂ°Ã…Â¸Ã‚Â§Ã‚Â¹ Clear Cart", style=discord.ButtonStyle.secondary, custom_id="cart_clear", row=row
         )
