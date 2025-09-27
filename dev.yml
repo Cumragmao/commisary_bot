@@ -1,0 +1,21 @@
+services:
+  commisary-bot:
+    build: .
+    container_name: commisary-bot
+    restart: unless-stopped
+    
+    environment:
+      - DISCORD_TOKEN=${DISCORD_TOKEN}
+      - GUILD_ID=${GUILD_ID:-}
+      - ORDERS_CHANNEL_ID=${ORDERS_CHANNEL_ID:-}
+      - SHOPKEEPER_ROLE_ID=${SHOPKEEPER_ROLE_ID}
+      - GOOGLE_SHEET_NAME=${GOOGLE_SHEET_NAME:-Stonewall_Commisary}
+      - GOOGLE_CREDENTIALS_FILE=/app/credentials.json
+      - DB_PATH=/app/data/commisary.db
+      - DEBUG_MODE=${DEBUG_MODE:-false}
+      - COPPER_PER_GOLD=${COPPER_PER_GOLD:-10000}
+      - PYTHONUTF8=1
+    
+    volumes:
+      - ./data:/app/data
+      - ./credentials.json:/app/credentials.json:ro
