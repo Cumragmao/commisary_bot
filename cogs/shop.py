@@ -17,6 +17,7 @@ MAX_OPTIONS = 25  # Discord max options per select
 EMOJI_CART = "\U0001F6D2"  # ??
 EMOJI_CANCEL = "\U0001F6D1"  # ??
 EMOJI_CHECK = "\u2705"  # ?z
+EMOJI_PRESET = "\U0001F4C2"  # Folder icon for presets
 WEEKDAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 class TicketActions(discord.ui.View):
@@ -51,6 +52,7 @@ class TicketActions(discord.ui.View):
         if not order:
             return await i.followup.send("Order not found.", ephemeral=True)
         order_id = int(order["order_id"])
+        owner_id = int(order.get("user_id") or 0)
         lines = await self.cog.db.get_lines(order_id)
         # Resolve a readable Discord name for the buyer
         buyer_name = await self.cog._resolve_user_name(i.guild, int(order["user_id"]))
@@ -77,7 +79,10 @@ class TicketActions(discord.ui.View):
                 emb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order")
                 ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                 self.cog._set_status_field(emb, f"{EMOJI_CHECK} Fulfilled by {i.user} at {ts}")
-                await i.message.edit(embed=emb, view=None)
+                await i.message.edit(
+                    embed=emb,
+                    view=OrderPresetShortcutView(self.cog, order_id, owner_id),
+                )
             except Exception:
                 pass
 
@@ -104,7 +109,10 @@ class TicketActions(discord.ui.View):
                             temb = tmsg.embeds[0] if tmsg.embeds else discord.Embed(title="Order Receipt")
                             ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                             temb.add_field(name="Status", value=f"{EMOJI_CHECK} Fulfilled by {i.user} at {ts}", inline=False)
-                            await tmsg.edit(embed=temb, view=None)
+                            await tmsg.edit(
+                                embed=temb,
+                                view=OrderPresetShortcutView(self.cog, order_id, owner_id),
+                            )
                         except Exception:
                             pass
 
@@ -134,6 +142,7 @@ class TicketActions(discord.ui.View):
         if not order:
             return await i.followup.send("Order not found.", ephemeral=True)
         order_id = int(order["order_id"])
+        owner_id = int(order.get("user_id") or 0)
 
         # No logging to Sheets for cancelled tickets
         await self.cog.db.close_order(order_id, "cancelled")
@@ -143,7 +152,10 @@ class TicketActions(discord.ui.View):
             emb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order")
             ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             self.cog._set_status_field(emb, f"{EMOJI_CANCEL} Cancelled by {i.user} at {ts}")
-            await i.message.edit(embed=emb, view=None)
+            await i.message.edit(
+                embed=emb,
+                view=OrderPresetShortcutView(self.cog, order_id, owner_id),
+            )
         except Exception:
             pass
 
@@ -170,7 +182,10 @@ class TicketActions(discord.ui.View):
                         temb = tmsg.embeds[0] if tmsg.embeds else discord.Embed(title="Order Receipt")
                         ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                         self.cog._set_status_field(temb, f"{EMOJI_CANCEL} Cancelled by {i.user} at {ts}")
-                        await tmsg.edit(embed=temb, view=None)
+                        await tmsg.edit(
+                            embed=temb,
+                            view=OrderPresetShortcutView(self.cog, order_id, owner_id),
+                        )
                     except Exception:
                         pass
         except Exception:
@@ -239,7 +254,10 @@ class UserOrderActions(discord.ui.View):
                 emb = msg.embeds[0] if msg.embeds else discord.Embed(title="Order")
                 ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                 self.cog._set_status_field(emb, f"{EMOJI_CANCEL} Cancelled by {i.user} (edit) at {ts}")
-                await msg.edit(embed=emb, view=None)
+                await msg.edit(
+                    embed=emb,
+                    view=OrderPresetShortcutView(self.cog, self.order_id, self.owner_id),
+                )
         except Exception:
             pass
 
@@ -248,7 +266,10 @@ class UserOrderActions(discord.ui.View):
             temb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order Receipt")
             ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             self.cog._set_status_field(temb, f"{EMOJI_CANCEL} Cancelled by {i.user} (edit) at {ts}")
-            await i.message.edit(embed=temb, view=None)
+            await i.message.edit(
+                embed=temb,
+                view=OrderPresetShortcutView(self.cog, self.order_id, self.owner_id),
+            )
         except Exception:
             pass
 
@@ -290,7 +311,10 @@ class UserOrderActions(discord.ui.View):
                 emb = msg.embeds[0] if msg.embeds else discord.Embed(title="Order")
                 ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                 self.cog._set_status_field(emb, f"{EMOJI_CANCEL} Cancelled by {i.user} at {ts}")
-                await msg.edit(embed=emb, view=None)
+                await msg.edit(
+                    embed=emb,
+                    view=OrderPresetShortcutView(self.cog, self.order_id, self.owner_id),
+                )
         except Exception:
             pass
 
@@ -299,13 +323,172 @@ class UserOrderActions(discord.ui.View):
             temb = i.message.embeds[0] if i.message.embeds else discord.Embed(title="Order Receipt")
             ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             self.cog._set_status_field(temb, f"{EMOJI_CANCEL} Cancelled by {i.user} at {ts}")
-            await i.message.edit(embed=temb, view=None)
+            await i.message.edit(
+                embed=temb,
+                view=OrderPresetShortcutView(self.cog, self.order_id, self.owner_id),
+            )
         except Exception:
             pass
 
-        # Clean, explicit emoji to avoid mojibake
-        await i.followup.send("Order cancelled.", ephemeral=True)
-        return
+    @discord.ui.button(
+        style=discord.ButtonStyle.primary,
+        label=f"{EMOJI_PRESET} Add to Presets",
+        custom_id="user_save_preset",
+        row=1,
+    )
+    async def user_save_preset(self, i: discord.Interaction, _: discord.ui.Button):
+        if int(i.user.id) != int(self.owner_id):
+            return await i.response.send_message(
+                "Only the order owner can save this preset.",
+                ephemeral=True,
+            )
+        order = await self.cog.db.get_order_by_id(self.order_id)
+        if not order:
+            return await i.response.send_message("Order not found.", ephemeral=True)
+        default_name = str(order.get("character_name") or f"Order {self.order_id}")
+        await i.response.send_modal(
+            SaveOrderPresetModal(
+                self.cog,
+                self.order_id,
+                self.owner_id,
+                default_name=default_name[:80],
+                default_character=str(order.get("character_name") or ""),
+            )
+        )
+
+class SavePresetModal(discord.ui.Modal):
+    def __init__(self, cog: "ShopCog", default_character: str = "", default_name: str = ""):
+        super().__init__(title="Save Current Cart", timeout=300)
+        self.cog = cog
+        self.name = discord.ui.TextInput(label="Preset name", max_length=80, default=default_name or "")
+        self.character = discord.ui.TextInput(
+            label="Character name",
+            default=default_character or "",
+            required=False,
+            max_length=12,
+        )
+        self.add_item(self.name)
+        self.add_item(self.character)
+
+    async def on_submit(self, mi: discord.Interaction):
+        await mi.response.defer(ephemeral=True)
+        snapshot = await self.cog.db.get_cart(mi.user.id)
+        if not snapshot.get("lines"):
+            await mi.followup.send("Your cart is empty.", ephemeral=True)
+            return
+        try:
+            preset_id = await self.cog.db.create_cart_preset_from_cart(
+                mi.user.id,
+                self.name.value,
+                self.character.value,
+            )
+        except ValueError as exc:
+            await mi.followup.send(str(exc), ephemeral=True)
+            return
+        filters = self.cog._panel_filters.setdefault(mi.user.id, {})
+        filters["preset_id"] = str(preset_id)
+        embed2, view2 = await self.cog._render_presets(mi.user)
+        await self.cog._edit_panel(mi, embed2, view2)
+        await mi.followup.send(
+            f"Preset '{self.name.value.strip() or 'Unnamed'}' saved.",
+            ephemeral=True,
+        )
+
+
+class SaveOrderPresetModal(discord.ui.Modal):
+    def __init__(
+        self,
+        cog: "ShopCog",
+        order_id: int,
+        owner_id: int,
+        *,
+        default_name: str = "",
+        default_character: str = "",
+    ):
+        super().__init__(title="Save Order as Preset", timeout=300)
+        self.cog = cog
+        self.order_id = int(order_id)
+        self.owner_id = int(owner_id)
+        self.name = discord.ui.TextInput(
+            label="Preset name",
+            default=default_name or "",
+            max_length=80,
+        )
+        self.character = discord.ui.TextInput(
+            label="Character name",
+            default=default_character or "",
+            required=False,
+            max_length=12,
+        )
+        self.add_item(self.name)
+        self.add_item(self.character)
+
+    async def on_submit(self, mi: discord.Interaction):
+        await mi.response.defer(ephemeral=True)
+        if int(mi.user.id) != self.owner_id:
+            await mi.followup.send(
+                "Only the order owner can save this preset.",
+                ephemeral=True,
+            )
+            return
+        order = await self.cog.db.get_order_by_id(self.order_id)
+        if not order:
+            await mi.followup.send("Order not found.", ephemeral=True)
+            return
+        lines = await self.cog.db.get_lines(self.order_id)
+        if not lines:
+            await mi.followup.send("Order has no items.", ephemeral=True)
+            return
+        try:
+            preset_id = await self.cog.db.create_cart_preset_from_lines(
+                mi.user.id,
+                self.name.value,
+                self.character.value,
+                lines,
+            )
+        except ValueError as exc:
+            await mi.followup.send(str(exc), ephemeral=True)
+            return
+        filters = self.cog._panel_filters.setdefault(mi.user.id, {})
+        filters["preset_id"] = str(preset_id)
+        embed2, view2 = await self.cog._render_presets(mi.user)
+        await self.cog._edit_panel(mi, embed2, view2)
+        await mi.followup.send(
+            f"Preset '{self.name.value.strip() or 'Unnamed'}' saved from order.",
+            ephemeral=True,
+        )
+
+class OrderPresetShortcutView(discord.ui.View):
+    def __init__(self, cog: "ShopCog", order_id: int, owner_id: int):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.order_id = int(order_id)
+        self.owner_id = int(owner_id)
+
+    @discord.ui.button(
+        style=discord.ButtonStyle.primary,
+        label=f"{EMOJI_PRESET} Add to Presets",
+        custom_id="order_save_preset_closed",
+    )
+    async def save_preset(self, i: discord.Interaction, _: discord.ui.Button):
+        if int(i.user.id) != self.owner_id:
+            return await i.response.send_message(
+                "Only the order owner can save this preset.",
+                ephemeral=True,
+            )
+        order = await self.cog.db.get_order_by_id(self.order_id)
+        if not order:
+            return await i.response.send_message("Order not found.", ephemeral=True)
+        default_name = str(order.get("character_name") or f"Order {self.order_id}")
+        await i.response.send_modal(
+            SaveOrderPresetModal(
+                self.cog,
+                self.order_id,
+                self.owner_id,
+                default_name=default_name[:80],
+                default_character=str(order.get("character_name") or ""),
+            )
+        )
 
 class ShopCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -524,10 +707,177 @@ class ShopCog(commands.Cog):
             next_dt = self._compute_next_reset(schedule, reference=datetime.now(timezone.utc) + timedelta(seconds=1))
             await self.db.set_weekly_reset_next(int(next_dt.timestamp()))
 
-    async def factory_reset_database(self) -> None:
-        await self.db.factory_reset()
+    async def factory_reset_database(
+        self,
+        *,
+        delete_discord_content: bool = False,
+        guild: Optional[discord.Guild] = None,
+    ) -> dict[str, Any]:
+        errors: list[str] = []
+        cleanup_targets: dict[str, Any] | None = None
+        if delete_discord_content:
+            try:
+                cleanup_targets = await self._collect_factory_reset_cleanup_targets()
+            except Exception as exc:
+                errors.append(f"Snapshot failed before reset: {exc}")
+                cleanup_targets = None
+        await self.db.factory_reset(delete_file=True)
         self.panels.clear()
+        self._panel_filters.clear()
+        self._home_view = None
         self._invalidate_role_cache()
+        summary: dict[str, Any] = {
+            "deleted_messages": 0,
+            "deleted_threads": 0,
+            "shop_message_deleted": False,
+            "errors": errors,
+        }
+        if delete_discord_content and cleanup_targets:
+            cleanup_summary = await self._purge_factory_reset_discord_content(cleanup_targets, guild)
+            cleanup_summary.setdefault("errors", [])
+            if errors:
+                cleanup_summary["errors"] = errors + [err for err in cleanup_summary["errors"] if err]
+            return cleanup_summary
+        return summary
+
+    async def _collect_factory_reset_cleanup_targets(self) -> dict[str, Any]:
+        shop_channel_id = int(await self.db.get_shop_channel_id() or 0)
+        shop_message_id = int(await self.db.get_shop_message_id() or 0)
+        orders_channel_id = int(await self.db.get_orders_channel_id() or 0)
+        order_refs_raw = await self.db.list_order_message_refs()
+        order_refs: list[dict[str, int]] = []
+        for ref in order_refs_raw:
+            try:
+                order_refs.append(
+                    {
+                        "order_id": int(ref.get("order_id") or 0),
+                        "message_id": int(ref.get("message_id") or 0),
+                        "thread_channel_id": int(ref.get("thread_channel_id") or 0),
+                        "thread_message_id": int(ref.get("thread_message_id") or 0),
+                    }
+                )
+            except Exception:
+                continue
+        receipt_threads = [int(t) for t in await self.db.list_receipt_thread_ids() if int(t)]
+        return {
+            "shop_channel_id": shop_channel_id,
+            "shop_message_id": shop_message_id,
+            "orders_channel_id": orders_channel_id,
+            "order_messages": order_refs,
+            "receipt_threads": receipt_threads,
+        }
+
+    async def _purge_factory_reset_discord_content(
+        self,
+        targets: dict[str, Any],
+        guild: Optional[discord.Guild],
+    ) -> dict[str, Any]:
+        summary: dict[str, Any] = {
+            "deleted_messages": 0,
+            "deleted_threads": 0,
+            "shop_message_deleted": False,
+            "errors": [],
+        }
+        channel_cache: dict[int, discord.abc.GuildChannel | None] = {}
+
+        async def resolve(channel_id: int) -> Optional[discord.abc.GuildChannel]:
+            if channel_id <= 0:
+                return None
+            if channel_id in channel_cache:
+                return channel_cache[channel_id]
+            channel = self.bot.get_channel(channel_id)
+            if channel is not None:
+                channel_cache[channel_id] = channel
+                return channel
+            if guild is not None:
+                try:
+                    channel = await guild.fetch_channel(channel_id)
+                    channel_cache[channel_id] = channel
+                    return channel
+                except Exception:
+                    pass
+            for g in self.bot.guilds:
+                if guild is not None and g.id == guild.id:
+                    continue
+                try:
+                    channel = await g.fetch_channel(channel_id)
+                    channel_cache[channel_id] = channel
+                    return channel
+                except Exception:
+                    continue
+            channel_cache[channel_id] = None
+            return None
+
+        shop_channel_id = int(targets.get("shop_channel_id") or 0)
+        shop_message_id = int(targets.get("shop_message_id") or 0)
+        if shop_channel_id and shop_message_id:
+            channel = await resolve(shop_channel_id)
+            if isinstance(channel, (discord.TextChannel, discord.Thread)):
+                try:
+                    msg = await channel.fetch_message(shop_message_id)
+                    await msg.delete()
+                    summary["deleted_messages"] += 1
+                    summary["shop_message_deleted"] = True
+                except discord.NotFound:
+                    pass
+                except discord.Forbidden as exc:
+                    summary["errors"].append(f"Missing permission to delete shop message {shop_message_id}: {exc}")
+                except Exception as exc:
+                    summary["errors"].append(f"Failed to delete shop message {shop_message_id}: {exc}")
+            else:
+                summary["errors"].append(
+                    f"Shop channel {shop_channel_id} not found; delete the pinned message manually."
+                )
+
+        orders_channel_id = int(targets.get("orders_channel_id") or 0)
+        orders_channel = await resolve(orders_channel_id) if orders_channel_id else None
+        order_refs = targets.get("order_messages") or []
+        if order_refs and orders_channel is None and orders_channel_id:
+            summary["errors"].append(
+                f"Orders channel {orders_channel_id} not found; order tickets may remain."
+            )
+        if isinstance(orders_channel, (discord.TextChannel, discord.Thread)):
+            for ref in order_refs:
+                message_id = int(ref.get("message_id") or 0)
+                if not message_id:
+                    continue
+                try:
+                    msg = await orders_channel.fetch_message(message_id)
+                    await msg.delete()
+                    summary["deleted_messages"] += 1
+                except discord.NotFound:
+                    continue
+                except discord.Forbidden as exc:
+                    summary["errors"].append(
+                        f"Missing permission to delete order message {message_id}: {exc}"
+                    )
+                except Exception as exc:
+                    summary["errors"].append(f"Failed to delete order message {message_id}: {exc}")
+
+        thread_ids: set[int] = set()
+        for ref in order_refs:
+            tid = int(ref.get("thread_channel_id") or 0)
+            if tid > 0:
+                thread_ids.add(tid)
+        for tid in targets.get("receipt_threads", []):
+            tid = int(tid)
+            if tid > 0:
+                thread_ids.add(tid)
+        for thread_id in thread_ids:
+            channel = await resolve(thread_id)
+            if isinstance(channel, discord.Thread):
+                try:
+                    await channel.delete()
+                    summary["deleted_threads"] += 1
+                except discord.NotFound:
+                    continue
+                except discord.Forbidden as exc:
+                    summary["errors"].append(
+                        f"Missing permission to delete thread {thread_id}: {exc}"
+                    )
+                except Exception as exc:
+                    summary["errors"].append(f"Failed to delete thread {thread_id}: {exc}")
+        return summary
 
     async def _admin_snapshot(self, guild: Optional[discord.Guild]) -> dict[str, Any]:
         shop_channel_id = await self.db.get_shop_channel_id()
@@ -561,7 +911,7 @@ class ShopCog(commands.Cog):
             return ", ".join(mentions)
 
         schedule_display = "Not configured"
-        next_display = "—"
+        next_display = "-"
         if schedule:
             weekday = WEEKDAY_NAMES[schedule["weekday"] % 7]
             schedule_display = f"{weekday} {schedule['hour']:02d}:{schedule['minute']:02d} UTC"
@@ -570,14 +920,14 @@ class ShopCog(commands.Cog):
                     next_dt = datetime.fromtimestamp(next_ts, tz=timezone.utc)
                     next_display = next_dt.strftime("%Y-%m-%d %H:%M UTC")
                 except Exception:
-                    next_display = "—"
-        last_display = "—"
+                    next_display = "-"
+        last_display = "-"
         if last_reset:
             try:
                 last_dt = datetime.fromtimestamp(last_reset, tz=timezone.utc)
                 last_display = last_dt.strftime("%Y-%m-%d %H:%M UTC")
             except Exception:
-                last_display = "—"
+                last_display = "-"
 
         return {
             "shop_channel_id": shop_channel_id,
@@ -1047,8 +1397,8 @@ class ShopCog(commands.Cog):
         # (inline per-line cart controls removed)
 
         # Row 3: navigation buttons to subviews
-        btn_manage_cart = discord.ui.Button(label="ÃƒÂ°Ã…Â¸Ã¢â‚¬ÂºÃ¢â‚¬â„¢ Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=3)
-        btn_manage_chars = discord.ui.Button(label="ÃƒÂ°Ã…Â¸Ã¢â‚¬ËœÃ‚Â¤ Add / Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=3)
+        btn_manage_cart = discord.ui.Button(label="Manage Cart", style=discord.ButtonStyle.primary, custom_id="manage_cart", row=3)
+        btn_manage_chars = discord.ui.Button(label="Add / Manage Characters", style=discord.ButtonStyle.secondary, custom_id="manage_chars", row=3)
 
         # Normalize labels to ASCII/escaped Unicode
         btn_manage_cart.label = f"{EMOJI_CART} Manage Cart"
@@ -1066,11 +1416,11 @@ class ShopCog(commands.Cog):
         view.add_item(btn_manage_cart)
         view.add_item(btn_manage_chars)
         row = 4
-        btn_clear = discord.ui.Button(
-            label="ÃƒÂ°Ã…Â¸Ã‚Â§Ã‚Â¹ Clear Cart", style=discord.ButtonStyle.secondary, custom_id="cart_clear", row=row
+        btn_presets = discord.ui.Button(
+            label="Order Presets", style=discord.ButtonStyle.secondary, custom_id="cart_presets", row=row
         )
         btn_order = discord.ui.Button(
-            label="ÃƒÂ¢Ã…â€œÃ¢â‚¬Â¦ Order Items",
+            label="Order Items",
             style=discord.ButtonStyle.success,
             custom_id="cart_order",
             row=row,
@@ -1078,14 +1428,11 @@ class ShopCog(commands.Cog):
         )
 
         # Normalize action button labels
-        btn_clear.label = "\U0001F9F9 Clear Cart"
-        # Disable Clear Cart when the cart is empty
-        btn_clear.disabled = not bool(lines)
+        btn_presets.label = f"{EMOJI_PRESET} Order Presets"
         btn_order.label = "\u2705 Order Items"
-        async def on_clear(i: discord.Interaction):
+        async def on_presets(i: discord.Interaction):
             await i.response.defer(ephemeral=True)
-            await self.db.clear_cart(i.user.id)
-            embed2, view2 = await self._render_panel(i.user)
+            embed2, view2 = await self._render_presets(i.user)
             await self._edit_panel(i, embed2, view2)
         async def on_order(i: discord.Interaction):
             await i.response.defer(ephemeral=True)
@@ -1132,9 +1479,9 @@ class ShopCog(commands.Cog):
                 pass
             embed2, view2 = await self._render_panel(i.user)
             await self._edit_panel(i, embed2, view2)
-        btn_clear.callback = on_clear
+        btn_presets.callback = on_presets
         btn_order.callback = on_order
-        view.add_item(btn_clear)
+        view.add_item(btn_presets)
         view.add_item(btn_order)
         return embed, view
     async def _render_manage_cart(self, user: discord.abc.User) -> tuple[discord.Embed, discord.ui.View]:
@@ -1157,18 +1504,20 @@ class ShopCog(commands.Cog):
                 for ln in lines[:MAX_OPTIONS]
             ]
             line_select = discord.ui.Select(placeholder="Choose a line", options=options, row=0)
-            async def on_pick(i: discord.Interaction):
 
+            async def on_pick(i: discord.Interaction):
                 # Acknowledge without sending extra messages; buttons read the current selection
                 await i.response.defer(ephemeral=True)
+
             line_select.callback = on_pick
             view.add_item(line_select)
-            btn_edit = discord.ui.Button(label="ÃƒÂ¢Ã…â€œÃ‚ÂÃƒÂ¯Ã‚Â¸Ã‚Â Edit Qty", style=discord.ButtonStyle.primary, row=1)
-            btn_remove = discord.ui.Button(label="ÃƒÂ°Ã…Â¸Ã¢â‚¬â€Ã¢â‚¬Ëœ Remove Line", style=discord.ButtonStyle.danger, row=1)
+            btn_edit = discord.ui.Button(label="Edit Qty", style=discord.ButtonStyle.primary, row=1)
+            btn_remove = discord.ui.Button(label="Remove Line", style=discord.ButtonStyle.danger, row=1)
 
             # Normalize per-line action labels
             btn_edit.label = "Edit Qty"
             btn_remove.label = "\U0001F5D1 Remove Line"
+
             async def on_edit(i: discord.Interaction):
                 if not line_select.values:
                     return await i.response.send_message("Pick a line first.", ephemeral=True)
@@ -1177,12 +1526,18 @@ class ShopCog(commands.Cog):
                 line = next((x for x in cart_now["lines"] if int(x["id"]) == line_id), None)
                 if not line:
                     return await i.response.send_message("Line not found.", ephemeral=True)
+
                 class EditQtyModal(discord.ui.Modal, title="Edit Quantity"):
                     def __init__(self, cog: "ShopCog"):
                         super().__init__(timeout=300)
                         self.cog = cog
-                        self.qty = discord.ui.TextInput(label=f"New qty for {line['name']}", placeholder=str(line['qty']), max_length=4)
+                        self.qty = discord.ui.TextInput(
+                            label=f"New qty for {line['name']}",
+                            placeholder=str(line['qty']),
+                            max_length=4,
+                        )
                         self.add_item(self.qty)
+
                     async def on_submit(self, mi: discord.Interaction):
                         await mi.response.defer(ephemeral=True)
                         try:
@@ -1191,24 +1546,36 @@ class ShopCog(commands.Cog):
                             return await mi.followup.send("Quantity must be a number.", ephemeral=True)
                         if new_qty < 0:
                             return await mi.followup.send("Quantity cannot be negative.", ephemeral=True)
+                        requested_qty = new_qty
 
                         # Weekly max enforcement
                         item = await self.cog.db.get_item_by_id(line["item_id"])
                         max_qty = int(item.get("weekly_max") or 0) if item else 0
+                        warning_message: Optional[str] = None
                         if max_qty > 0 and new_qty > 0:
                             pending = await self.cog.db.user_item_pending_qty(mi.user.id, line["item_id"])
                             weekly = await self.cog.db.get_weekly_total(mi.user.id, line["item_id"])
                             current = int(line["qty"])
-                            projected = weekly + (pending - current + new_qty)
-                            if projected > max_qty:
+                            available = max_qty - (weekly + pending - current)
+                            if available <= 0:
                                 return await mi.followup.send(
-                                    f"Weekly limit for {line['name']} is {max_qty}. You have {pending} pending and {weekly} fulfilled this week.",
+                                    f"Weekly limit for {line['name']} is {max_qty}. You have {pending} pending and {weekly} fulfilled this week, so nothing more can be added right now.",
                                     ephemeral=True,
+                                )
+                            if new_qty > available:
+                                new_qty = available
+                                warning_message = (
+                                    f"Weekly limit for {line['name']} is {max_qty}. You have {pending} pending and {weekly} fulfilled this week. Set quantity to {new_qty} (requested {requested_qty})."
                                 )
                         await self.cog.db.update_cart_qty(mi.user.id, line_id, new_qty)
                         embed2, view2 = await self.cog._render_manage_cart(mi.user)
                         await self.cog._edit_panel(mi, embed2, view2)
+                        if warning_message:
+                            await mi.followup.send(warning_message, ephemeral=True)
+                            return
+
                 await i.response.send_modal(EditQtyModal(self))
+
             async def on_remove(i: discord.Interaction):
                 await i.response.defer(ephemeral=True)
                 if not line_select.values:
@@ -1217,15 +1584,352 @@ class ShopCog(commands.Cog):
                 await self.db.remove_cart_line(i.user.id, line_id)
                 embed2, view2 = await self._render_manage_cart(i.user)
                 await self._edit_panel(i, embed2, view2)
+
             btn_edit.callback = on_edit
             btn_remove.callback = on_remove
             view.add_item(btn_edit)
             view.add_item(btn_remove)
+
+        btn_clear = discord.ui.Button(label="Clear Cart", style=discord.ButtonStyle.secondary, row=2)
+        btn_clear.label = "\U0001F9F9 Clear Cart"
+        btn_clear.disabled = not bool(lines)
+
+        async def on_clear(i: discord.Interaction):
+            await i.response.defer(ephemeral=True)
+            await self.db.clear_cart(i.user.id)
+            embed2, view2 = await self._render_manage_cart(i.user)
+            await self._edit_panel(i, embed2, view2)
+
+        btn_clear.callback = on_clear
+        view.add_item(btn_clear)
+
         btn_back = discord.ui.Button(label="Back to Shop", style=discord.ButtonStyle.secondary, row=4)
+
         async def on_back(i: discord.Interaction):
             await i.response.defer(ephemeral=True)
             embed2, view2 = await self._render_panel(i.user)
             await self._edit_panel(i, embed2, view2)
+
+        btn_back.callback = on_back
+        view.add_item(btn_back)
+        return embed, view
+    async def _render_presets(self, user: discord.abc.User) -> tuple[discord.Embed, discord.ui.View]:
+        user_id = user.id
+        presets = await self.db.list_cart_presets(user_id)
+        cart_info = await self.db.get_cart(user_id)
+        cart_lines = cart_info.get("lines", [])
+        cart_has_lines = bool(cart_lines)
+        active_char = await self.db.get_active_character(user_id)
+
+        filters = self._panel_filters.setdefault(user_id, {})
+        selected_id: Optional[int] = None
+        if presets:
+            stored = filters.get("preset_id")
+            for preset in presets:
+                if stored and str(preset["preset_id"]) == stored:
+                    selected_id = int(preset["preset_id"])
+                    break
+            if selected_id is None:
+                selected_id = int(presets[0]["preset_id"])
+                filters["preset_id"] = str(selected_id)
+        else:
+            filters.pop("preset_id", None)
+
+        selected_preset = None
+        if selected_id is not None:
+            selected_preset = await self.db.get_cart_preset(user_id, selected_id)
+            if not selected_preset:
+                filters.pop("preset_id", None)
+                selected_preset = None
+                selected_id = None
+
+        embed = discord.Embed(
+            title="Order Presets",
+            description="Save frequently used carts and load them in a tap.",
+            color=discord.Color.blurple(),
+        )
+        if selected_preset:
+            character_name = selected_preset.get("character_name") or ""
+            summary = character_name or "(no character)"
+            lines_preview = self._format_line_items(selected_preset.get("lines", [])[:MAX_OPTIONS])
+            embed.add_field(
+                name=f"Selected: {selected_preset['name']} -> {summary}",
+                value=lines_preview or "*(empty)*",
+                inline=False,
+            )
+            if selected_preset.get("lines") and len(selected_preset["lines"]) > MAX_OPTIONS:
+                embed.add_field(
+                    name="Truncated",
+                    value=f"Showing first {MAX_OPTIONS} items.",
+                    inline=False,
+                )
+        elif presets:
+            names = "\n".join(f"- {row['name']}" for row in presets[:MAX_OPTIONS])
+            embed.add_field(name="Saved presets", value=names, inline=False)
+        else:
+            embed.add_field(
+                name="No presets yet",
+                value="Use **Save Current Cart** to capture your first preset.",
+                inline=False,
+            )
+
+        view = discord.ui.View(timeout=300)
+        if presets:
+            options: list[discord.SelectOption] = []
+            for preset in presets[:MAX_OPTIONS]:
+                label = preset["name"][:100]
+                description = (preset.get("character_name") or "No character")[:100]
+                option = discord.SelectOption(
+                    label=label,
+                    value=str(preset["preset_id"]),
+                    description=description if description else None,
+                    default=selected_id is not None and preset["preset_id"] == selected_id,
+                )
+                options.append(option)
+            preset_select = discord.ui.Select(
+                placeholder="Choose a preset",
+                options=options,
+                row=0,
+            )
+
+            async def on_select(i: discord.Interaction):
+                self._panel_filters.setdefault(i.user.id, {})["preset_id"] = preset_select.values[0]
+                embed2, view2 = await self._render_presets(i.user)
+                await self._edit_panel(i, embed2, view2)
+
+            preset_select.callback = on_select
+            view.add_item(preset_select)
+        else:
+            empty_select = discord.ui.Select(
+                placeholder="No presets saved yet",
+                options=[discord.SelectOption(label="No presets available", value="none")],
+                row=0,
+                disabled=True,
+            )
+            view.add_item(empty_select)
+
+        class PresetDetailsModal(discord.ui.Modal, title="Preset Details"):
+            def __init__(self, cog: "ShopCog", preset: dict[str, Any]):
+                super().__init__(timeout=300)
+                self.cog = cog
+                self.preset_id = int(preset["preset_id"])
+                self.name = discord.ui.TextInput(
+                    label="Preset name",
+                    default=str(preset["name"]),
+                    max_length=80,
+                )
+                self.character = discord.ui.TextInput(
+                    label="Character name",
+                    default=str(preset.get("character_name") or ""),
+                    required=False,
+                    max_length=12,
+                )
+                self.add_item(self.name)
+                self.add_item(self.character)
+
+            async def on_submit(self, mi: discord.Interaction):
+                await mi.response.defer(ephemeral=True)
+                try:
+                    await self.cog.db.rename_cart_preset(
+                        mi.user.id,
+                        self.preset_id,
+                        self.name.value,
+                        self.character.value,
+                    )
+                except ValueError as exc:
+                    await mi.followup.send(str(exc), ephemeral=True)
+                    return
+                filters = self.cog._panel_filters.setdefault(mi.user.id, {})
+                filters["preset_id"] = str(self.preset_id)
+                embed2, view2 = await self.cog._render_presets(mi.user)
+                await self.cog._edit_panel(mi, embed2, view2)
+                await mi.followup.send("Preset updated.", ephemeral=True)
+
+        btn_load = discord.ui.Button(
+            label="Load to Cart",
+            style=discord.ButtonStyle.primary,
+            row=1,
+            disabled=selected_id is None,
+        )
+
+        async def on_load(i: discord.Interaction):
+            if selected_id is None:
+                return await i.response.send_message("Select a preset first.", ephemeral=True)
+            await i.response.defer(ephemeral=True)
+            preset = await self.db.get_cart_preset(i.user.id, selected_id)
+            if not preset:
+                if filters.get("preset_id") == str(selected_id):
+                    filters.pop("preset_id", None)
+                embed2, view2 = await self._render_presets(i.user)
+                await self._edit_panel(i, embed2, view2)
+                await i.followup.send("Preset not found.", ephemeral=True)
+                return
+
+            preset_lines = list(preset.get("lines", []) or [])
+            if not preset_lines:
+                await i.followup.send("Preset is empty.", ephemeral=True)
+                return
+
+            await self.db.clear_cart(i.user.id)
+
+            adjustments: list[str] = []
+            added_any = False
+
+            for line in preset_lines:
+                item_id = str(line.get("item_id") or "")
+                name = str(line.get("name") or "(unnamed)")
+                try:
+                    requested_qty = int(line.get("qty") or 0)
+                except Exception:
+                    requested_qty = 0
+                if not item_id or requested_qty <= 0:
+                    continue
+                try:
+                    price_cp = int(line.get("price_cp") or 0)
+                except Exception:
+                    price_cp = 0
+                purpose = str(line.get("purpose") or "")
+
+                allowed_qty = requested_qty
+                item = await self.db.get_item_by_id(item_id)
+                max_qty = int(item.get("weekly_max") or 0) if item else 0
+                if max_qty > 0:
+                    pending = await self.db.user_item_pending_qty(i.user.id, item_id)
+                    weekly = await self.db.get_weekly_total(i.user.id, item_id)
+                    available = max_qty - (pending + weekly)
+                    if available <= 0:
+                        adjustments.append(f"{name}: weekly max {max_qty} reached; skipped.")
+                        continue
+                    if allowed_qty > available:
+                        allowed_qty = available
+                        adjustments.append(f"{name}: added {allowed_qty} of {requested_qty} (weekly max {max_qty}).")
+
+                if allowed_qty <= 0:
+                    continue
+
+                await self.db.add_to_cart(
+                    i.user.id,
+                    item_id,
+                    name,
+                    allowed_qty,
+                    price_cp,
+                    purpose=purpose,
+                )
+                added_any = True
+                if not item:
+                    adjustments.append(f"{name}: item not found in store; added without weekly cap.")
+
+            character_name = preset.get("character_name") or ""
+            if character_name:
+                try:
+                    await self.db.set_active_character(i.user.id, character_name)
+                except ValueError:
+                    pass
+
+            embed2, view2 = await self._render_panel(i.user)
+            await self._edit_panel(i, embed2, view2)
+
+            message = f"Loaded preset '{preset['name']}' into your cart."
+            if character_name:
+                message += f" Active character set to {character_name}."
+            if not added_any:
+                message += " No items were added (weekly limits already reached)."
+            if adjustments:
+                shown = adjustments[:4]
+                message += "\n" + "\n".join(shown)
+                remaining = len(adjustments) - len(shown)
+                if remaining > 0:
+                    message += f"\n(+{remaining} more adjustments)"
+            await i.followup.send(message, ephemeral=True)
+
+        btn_load.callback = on_load
+        view.add_item(btn_load)
+
+        btn_update = discord.ui.Button(
+            label="Update from Cart",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+            disabled=selected_id is None or not cart_has_lines,
+        )
+
+        async def on_update(i: discord.Interaction):
+            if selected_id is None:
+                return await i.response.send_message("Select a preset first.", ephemeral=True)
+            await i.response.defer(ephemeral=True)
+            snapshot = await self.db.get_cart(i.user.id)
+            if not snapshot.get("lines"):
+                await i.followup.send("Your cart is empty.", ephemeral=True)
+                return
+            try:
+                await self.db.update_cart_preset_from_cart(i.user.id, selected_id)
+            except ValueError as exc:
+                await i.followup.send(str(exc), ephemeral=True)
+                return
+            embed2, view2 = await self._render_presets(i.user)
+            await self._edit_panel(i, embed2, view2)
+            await i.followup.send("Preset updated from your cart.", ephemeral=True)
+
+        btn_update.callback = on_update
+        view.add_item(btn_update)
+
+        btn_edit = discord.ui.Button(
+            label="Rename / Character",
+            style=discord.ButtonStyle.secondary,
+            row=2,
+            disabled=selected_id is None,
+        )
+
+        async def on_edit_details(i: discord.Interaction):
+            if selected_preset is None:
+                return await i.response.send_message("Select a preset first.", ephemeral=True)
+            await i.response.send_modal(PresetDetailsModal(self, selected_preset))
+
+        btn_edit.callback = on_edit_details
+        view.add_item(btn_edit)
+
+        btn_delete = discord.ui.Button(
+            label="Delete Preset",
+            style=discord.ButtonStyle.danger,
+            row=2,
+            disabled=selected_id is None,
+        )
+
+        async def on_delete(i: discord.Interaction):
+            if selected_id is None:
+                return await i.response.send_message("Select a preset first.", ephemeral=True)
+            await i.response.defer(ephemeral=True)
+            await self.db.delete_cart_preset(i.user.id, selected_id)
+            if filters.get("preset_id") == str(selected_id):
+                filters.pop("preset_id", None)
+            embed2, view2 = await self._render_presets(i.user)
+            await self._edit_panel(i, embed2, view2)
+            await i.followup.send("Preset deleted.", ephemeral=True)
+
+        btn_delete.callback = on_delete
+        view.add_item(btn_delete)
+
+        btn_save = discord.ui.Button(
+            label="Save Current Cart",
+            style=discord.ButtonStyle.success,
+            row=3,
+            disabled=not cart_has_lines,
+        )
+
+        async def on_save(i: discord.Interaction):
+            if not cart_has_lines:
+                return await i.response.send_message("Your cart is empty.", ephemeral=True)
+            await i.response.send_modal(SavePresetModal(self, default_character=str(active_char or "")))
+
+        btn_save.callback = on_save
+        view.add_item(btn_save)
+
+        btn_back = discord.ui.Button(label="Back to Shop", style=discord.ButtonStyle.secondary, row=4)
+
+        async def on_back(i: discord.Interaction):
+            await i.response.defer(ephemeral=True)
+            embed2, view2 = await self._render_panel(i.user)
+            await self._edit_panel(i, embed2, view2)
+
         btn_back.callback = on_back
         view.add_item(btn_back)
         return embed, view
@@ -1670,9 +2374,9 @@ class AdminDatabaseView(BaseAdminView):
 
     @discord.ui.button(label="Factory Reset", style=discord.ButtonStyle.danger, row=2)
     async def factory_reset(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
-        confirm = FactoryResetConfirm(self.cog, self.user_id, parent=self).attach(self.message_id)
-        embed = await confirm.build_embed(interaction.guild)
-        await interaction.response.edit_message(embed=embed, view=confirm)
+        options = FactoryResetOptions(self.cog, self.user_id, parent=self).attach(self.message_id)
+        embed = await options.build_embed(interaction.guild)
+        await interaction.response.edit_message(embed=embed, view=options)
 
     @discord.ui.button(label="Back", style=discord.ButtonStyle.secondary, row=4)
     async def back(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
@@ -1805,16 +2509,71 @@ class WeeklyResetModal(discord.ui.Modal):
             await interaction.followup.edit_message(message_id=self.parent_view.message_id, embed=embed, view=self.parent_view)
 
 
-class FactoryResetConfirm(BaseAdminView):
-    def __init__(self, cog: "ShopCog", user_id: int, *, parent: AdminDatabaseView):
+
+class FactoryResetOptions(BaseAdminView):
+    def __init__(self, cog: "ShopCog", user_id: int, *, parent: "AdminDatabaseView"):
         super().__init__(cog, user_id, timeout=60)
         self.parent = parent
 
     async def build_embed(self, guild: Optional[discord.Guild]) -> discord.Embed:
         return discord.Embed(
+            title="Factory Reset",
+            description=(
+                "Choose whether the factory reset should also delete Stonewall Commisary order messages "
+                "and receipt threads created by the bot before continuing."
+            ),
+            color=discord.Color.orange(),
+        )
+
+    @discord.ui.button(label="Delete messages & threads", style=discord.ButtonStyle.danger)
+    async def delete_messages(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        confirm = FactoryResetConfirm(
+            self.cog,
+            self.user_id,
+            parent=self.parent,
+            delete_discord_content=True,
+        ).attach(self.message_id)
+        embed = await confirm.build_embed(interaction.guild)
+        await interaction.response.edit_message(embed=embed, view=confirm)
+
+    @discord.ui.button(label="Keep messages/threads", style=discord.ButtonStyle.secondary)
+    async def keep_messages(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        confirm = FactoryResetConfirm(
+            self.cog,
+            self.user_id,
+            parent=self.parent,
+            delete_discord_content=False,
+        ).attach(self.message_id)
+        embed = await confirm.build_embed(interaction.guild)
+        await interaction.response.edit_message(embed=embed, view=confirm)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=False)
+        self.parent.message_id = self.message_id
+        embed = await self.parent.build_embed(interaction.guild)
+        await interaction.followup.edit_message(message_id=self.message_id, embed=embed, view=self.parent)
+        await interaction.followup.send("Factory reset cancelled.", ephemeral=True)
+
+
+
+class FactoryResetConfirm(BaseAdminView):
+    def __init__(self, cog: "ShopCog", user_id: int, *, parent: "AdminDatabaseView", delete_discord_content: bool):
+        super().__init__(cog, user_id, timeout=60)
+        self.parent = parent
+        self.delete_discord_content = delete_discord_content
+
+    async def build_embed(self, guild: Optional[discord.Guild]) -> discord.Embed:
+        cleanup_line = (
+            "Discord cleanup: order messages and receipt threads created by the bot will be deleted."
+            if self.delete_discord_content
+            else "Discord cleanup: existing order messages and receipt threads will be kept."
+        )
+        return discord.Embed(
             title="Confirm Factory Reset",
             description=(
                 "This will delete all items, carts, orders, characters, and settings stored by the bot.\n"
+                f"{cleanup_line}\n"
                 "This cannot be undone."
             ),
             color=discord.Color.red(),
@@ -1824,8 +2583,35 @@ class FactoryResetConfirm(BaseAdminView):
     async def confirm(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         await interaction.response.defer(ephemeral=True, thinking=False)
         try:
-            await self.cog.factory_reset_database()
-            msg = "Factory reset complete."
+            result = await self.cog.factory_reset_database(
+                delete_discord_content=self.delete_discord_content,
+                guild=interaction.guild,
+            )
+            msg_lines = ["Factory reset complete."]
+            if self.delete_discord_content:
+                removed_bits: list[str] = []
+                removed_messages = int(result.get("deleted_messages") or 0)
+                removed_threads = int(result.get("deleted_threads") or 0)
+                if removed_messages:
+                    removed_bits.append(f"{removed_messages} message(s)")
+                if removed_threads:
+                    removed_bits.append(f"{removed_threads} thread(s)")
+                if removed_bits:
+                    msg_lines.append("Removed " + ", ".join(removed_bits) + ".")
+                else:
+                    msg_lines.append("No Discord messages or threads were removed.")
+                if result.get("shop_message_deleted"):
+                    msg_lines.append("The shop panel message will be recreated automatically when needed.")
+            errors = [err for err in (result.get("errors") or []) if err]
+            if errors:
+                msg_lines.append("Issues:")
+                max_errors = 3
+                for err in errors[:max_errors]:
+                    msg_lines.append(f"- {err}")
+                remaining = len(errors) - max_errors
+                if remaining > 0:
+                    msg_lines.append(f"...and {remaining} more issue(s).")
+            msg = "\n".join(msg_lines)
         except Exception as exc:
             msg = f"Factory reset failed: {exc}"
         self.parent.message_id = self.message_id
@@ -1840,4 +2626,10 @@ class FactoryResetConfirm(BaseAdminView):
         embed = await self.parent.build_embed(interaction.guild)
         await interaction.followup.edit_message(message_id=self.message_id, embed=embed, view=self.parent)
         await interaction.followup.send("Factory reset cancelled.", ephemeral=True)
+
+
+
+
+
+
 
