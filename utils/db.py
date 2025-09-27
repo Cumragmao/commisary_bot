@@ -64,6 +64,29 @@ CREATE INDEX IF NOT EXISTS idx_lines_order ON order_lines(order_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_carts_user ON carts(user_id);
 CREATE INDEX IF NOT EXISTS idx_cart_lines_cart ON cart_lines(cart_id);
 
+CREATE TABLE IF NOT EXISTS cart_presets (
+  preset_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id     INTEGER NOT NULL,
+  name        TEXT NOT NULL DEFAULT '',
+  character_name TEXT NOT NULL DEFAULT '',
+  created_at  INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+  updated_at  INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+);
+
+CREATE TABLE IF NOT EXISTS cart_preset_lines (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  preset_id INTEGER NOT NULL,
+  item_id   TEXT NOT NULL,
+  name      TEXT NOT NULL,
+  qty       INTEGER NOT NULL,
+  price_cp  INTEGER NOT NULL,
+  purpose   TEXT NOT NULL DEFAULT '',
+  FOREIGN KEY(preset_id) REFERENCES cart_presets(preset_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_cart_presets_user ON cart_presets(user_id);
+CREATE INDEX IF NOT EXISTS idx_cart_preset_lines_preset ON cart_preset_lines(preset_id);
+
 -- Characters and user settings
 CREATE TABLE IF NOT EXISTS characters (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,6 +166,7 @@ class DB:
         if self._conn is None:
             self._conn = sqlite3.connect(self.path, check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys = ON")
             self._conn.executescript(SCHEMA)
             # simple migrations for new columns
             try:
@@ -349,16 +373,37 @@ class DB:
             conn.commit()
         await self._run(_remove)
 
-    async def factory_reset(self) -> None:
-        """Dangerous: wipe all user/content tables. Intended for debug-only resets."""
+    async def factory_reset(self, *, delete_file: bool = False) -> None:
+        """Dangerous: wipe all stored data. If delete_file is True, remove the SQLite file entirely."""
         def _reset():
+            if delete_file:
+                if self._conn is not None:
+                    try:
+                        self._conn.close()
+                    except Exception:
+                        pass
+                    finally:
+                        self._conn = None
+                base = Path(self.path)
+                candidates = [base] + [Path(str(base) + suffix) for suffix in ('-wal', '-shm', '-journal')]
+                for target in candidates:
+                    try:
+                        target.unlink()
+                    except FileNotFoundError:
+                        continue
+                    except Exception:
+                        pass
+                return
             conn = self._connect()
             conn.executescript(
                 """
                 DELETE FROM order_lines;
                 DELETE FROM orders;
+                DELETE FROM cart_preset_lines;
+                DELETE FROM cart_presets;
                 DELETE FROM cart_lines;
                 DELETE FROM carts;
+                DELETE FROM weekly_totals;
                 DELETE FROM characters;
                 DELETE FROM user_settings;
                 DELETE FROM items;
@@ -381,6 +426,263 @@ class DB:
             conn.execute("DELETE FROM carts WHERE cart_id=?", (cart_id,))
             conn.commit()
         await self._run(_clear)
+
+    async def list_cart_presets(self, user_id: int) -> List[Dict[str, Any]]:
+        def _list():
+            conn = self._connect()
+            cur = conn.execute(
+                """
+                SELECT preset_id, name, character_name, updated_at
+                FROM cart_presets
+                WHERE user_id=?
+                ORDER BY updated_at DESC, preset_id DESC
+                """,
+                (user_id,),
+            )
+            return [dict(row) for row in cur.fetchall()]
+        return await self._run(_list)
+
+    async def get_cart_preset(self, user_id: int, preset_id: int) -> Optional[Dict[str, Any]]:
+        def _get():
+            conn = self._connect()
+            cur = conn.execute(
+                "SELECT * FROM cart_presets WHERE user_id=? AND preset_id=?",
+                (user_id, int(preset_id)),
+            )
+            preset = cur.fetchone()
+            if not preset:
+                return None
+            preset_dict = dict(preset)
+            cur_lines = conn.execute(
+                """
+                SELECT item_id, name, qty, price_cp, purpose
+                FROM cart_preset_lines
+                WHERE preset_id=?
+                ORDER BY id
+                """,
+                (int(preset_dict["preset_id"]),),
+            )
+            preset_dict["lines"] = [dict(row) for row in cur_lines.fetchall()]
+            return preset_dict
+        return await self._run(_get)
+
+    async def create_cart_preset_from_cart(self, user_id: int, name: str, character_name: str) -> int:
+        def _create():
+            conn = self._connect()
+            cur = conn.execute(
+                "SELECT cart_id FROM carts WHERE user_id=?",
+                (user_id,),
+            )
+            cart = cur.fetchone()
+            if not cart:
+                raise ValueError('Your cart is empty.')
+            cart_id = int(cart["cart_id"])
+            cur_lines = conn.execute(
+                """
+                SELECT item_id, name, qty, price_cp, purpose
+                FROM cart_lines
+                WHERE cart_id=?
+                ORDER BY id
+                """,
+                (cart_id,),
+            )
+            rows = cur_lines.fetchall()
+            if not rows:
+                raise ValueError('Your cart is empty.')
+            preset_name = (name or '').strip() or 'Unnamed'
+            preset_character = (character_name or '').strip()
+            try:
+                conn.execute('BEGIN')
+                cur_insert = conn.execute(
+                    "INSERT INTO cart_presets(user_id, name, character_name) VALUES(?, ?, ?)",
+                    (user_id, preset_name, preset_character),
+                )
+                preset_id = int(cur_insert.lastrowid)
+                payload = [
+                    (
+                        preset_id,
+                        str(row["item_id"]),
+                        str(row["name"]),
+                        int(row["qty"]),
+                        int(row["price_cp"]),
+                        str(row["purpose"] or ""),
+                    )
+                    for row in rows
+                ]
+                conn.executemany(
+                    "INSERT INTO cart_preset_lines(preset_id,item_id,name,qty,price_cp,purpose) VALUES(?,?,?,?,?,?)",
+                    payload,
+                )
+                conn.execute(
+                    "UPDATE cart_presets SET updated_at=strftime('%s','now') WHERE preset_id=?",
+                    (preset_id,),
+                )
+                conn.commit()
+                return preset_id
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        return await self._run(_create)
+
+    async def create_cart_preset_from_lines(self, user_id: int, name: str, character_name: str, lines: List[Dict[str, Any]]) -> int:
+        normalized_lines = []
+        for line in lines or []:
+            try:
+                qty = int(line.get('qty') or 0)
+            except Exception:
+                qty = 0
+            if qty <= 0:
+                continue
+            try:
+                price_cp = int(line.get('price_cp') or 0)
+            except Exception:
+                price_cp = 0
+            normalized_lines.append((str(line.get('item_id') or ''), str(line.get('name') or ''), qty, price_cp, str(line.get('purpose') or '')))
+        if not normalized_lines:
+            raise ValueError('Preset is empty.')
+
+        def _create():
+            conn = self._connect()
+            preset_name = (name or '').strip() or 'Unnamed'
+            preset_character = (character_name or '').strip()
+            try:
+                conn.execute('BEGIN')
+                cur_insert = conn.execute(
+                    "INSERT INTO cart_presets(user_id, name, character_name) VALUES(?, ?, ?)",
+                    (user_id, preset_name, preset_character),
+                )
+                preset_id = int(cur_insert.lastrowid)
+                payload = [
+                    (
+                        preset_id,
+                        item_id,
+                        item_name,
+                        qty,
+                        price_cp,
+                        purpose,
+                    )
+                    for (item_id, item_name, qty, price_cp, purpose) in normalized_lines
+                ]
+                conn.executemany(
+                    "INSERT INTO cart_preset_lines(preset_id,item_id,name,qty,price_cp,purpose) VALUES(?,?,?,?,?,?)",
+                    payload,
+                )
+                conn.execute(
+                    "UPDATE cart_presets SET updated_at=strftime('%s','now') WHERE preset_id=?",
+                    (preset_id,),
+                )
+                conn.commit()
+                return preset_id
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        return await self._run(_create)
+
+    async def rename_cart_preset(self, user_id: int, preset_id: int, new_name: str, character_name: str) -> None:
+        def _rename():
+            conn = self._connect()
+            preset_name = (new_name or '').strip() or 'Unnamed'
+            preset_character = (character_name or '').strip()
+            cur = conn.execute(
+                """
+                UPDATE cart_presets
+                SET name=?, character_name=?, updated_at=strftime('%s','now')
+                WHERE preset_id=? AND user_id=?
+                """,
+                (preset_name, preset_character, int(preset_id), user_id),
+            )
+            if cur.rowcount == 0:
+                raise ValueError('Preset not found.')
+            conn.commit()
+        await self._run(_rename)
+
+    async def update_cart_preset_from_cart(self, user_id: int, preset_id: int) -> None:
+        def _update():
+            conn = self._connect()
+            cur_cart = conn.execute(
+                "SELECT cart_id FROM carts WHERE user_id=?",
+                (user_id,),
+            )
+            cart = cur_cart.fetchone()
+            if not cart:
+                raise ValueError('Your cart is empty.')
+            cart_id = int(cart["cart_id"])
+            cur_lines = conn.execute(
+                """
+                SELECT item_id, name, qty, price_cp, purpose
+                FROM cart_lines
+                WHERE cart_id=?
+                ORDER BY id
+                """,
+                (cart_id,),
+            )
+            rows = cur_lines.fetchall()
+            if not rows:
+                raise ValueError('Your cart is empty.')
+            try:
+                conn.execute('BEGIN')
+                cur = conn.execute(
+                    "UPDATE cart_presets SET updated_at=strftime('%s','now') WHERE preset_id=? AND user_id=?",
+                    (int(preset_id), user_id),
+                )
+                if cur.rowcount == 0:
+                    conn.rollback()
+                    raise ValueError('Preset not found.')
+                conn.execute(
+                    "DELETE FROM cart_preset_lines WHERE preset_id=?",
+                    (int(preset_id),),
+                )
+                payload = [
+                    (
+                        int(preset_id),
+                        str(row["item_id"]),
+                        str(row["name"]),
+                        int(row["qty"]),
+                        int(row["price_cp"]),
+                        str(row["purpose"] or ""),
+                    )
+                    for row in rows
+                ]
+                conn.executemany(
+                    "INSERT INTO cart_preset_lines(preset_id,item_id,name,qty,price_cp,purpose) VALUES(?,?,?,?,?,?)",
+                    payload,
+                )
+                conn.commit()
+            except ValueError:
+                raise
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        await self._run(_update)
+
+    async def delete_cart_preset(self, user_id: int, preset_id: int) -> None:
+        def _delete():
+            conn = self._connect()
+            cur = conn.execute(
+                "SELECT 1 FROM cart_presets WHERE preset_id=? AND user_id=?",
+                (int(preset_id), user_id),
+            )
+            if not cur.fetchone():
+                return
+            try:
+                conn.execute('BEGIN')
+                conn.execute(
+                    "DELETE FROM cart_preset_lines WHERE preset_id=?",
+                    (int(preset_id),),
+                )
+                conn.execute(
+                    "DELETE FROM cart_presets WHERE preset_id=? AND user_id=?",
+                    (int(preset_id), user_id),
+                )
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        await self._run(_delete)
 
     # removed unused cart_total_cp
 
@@ -495,6 +797,51 @@ class DB:
             )
             conn.commit()
         await self._run(_set)
+
+
+    async def list_order_message_refs(self) -> list[dict[str, int]]:
+        def _list():
+            conn = self._connect()
+            cur = conn.execute(
+                "SELECT order_id, message_id, thread_channel_id, thread_message_id FROM orders"
+            )
+            rows = cur.fetchall()
+            result: list[dict[str, int]] = []
+            for row in rows:
+                data = dict(row)
+                result.append(
+                    {
+                        "order_id": int(data.get("order_id") or 0),
+                        "message_id": int(data.get("message_id") or 0),
+                        "thread_channel_id": int(data.get("thread_channel_id") or 0),
+                        "thread_message_id": int(data.get("thread_message_id") or 0),
+                    }
+                )
+            return result
+        return await self._run(_list)
+
+    async def list_receipt_thread_ids(self) -> list[int]:
+        def _list():
+            conn = self._connect()
+            cur = conn.execute(
+                "SELECT receipt_thread_id FROM user_settings WHERE receipt_thread_id IS NOT NULL AND receipt_thread_id != 0"
+            )
+            seen: set[int] = set()
+            result: list[int] = []
+            for row in cur.fetchall():
+                try:
+                    value = int(row[0])
+                except Exception:
+                    try:
+                        value = int(row["receipt_thread_id"])
+                    except Exception:
+                        continue
+                if value <= 0 or value in seen:
+                    continue
+                seen.add(value)
+                result.append(value)
+            return result
+        return await self._run(_list)
 
     # ---------- characters ----------
     async def add_character(self, user_id: int, name: str) -> None:
